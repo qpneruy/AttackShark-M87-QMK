@@ -15,7 +15,7 @@ public sealed class M87KeyboardDeviceInfo : IKeyboardDeviceInfo
 /// <summary>
 /// Physical 92-LED layout for the AttackShark M87 (87 ANSI TKL keys + mode indicator + logo + right light strip).
 /// </summary>
-public sealed class M87KeyboardDevice : AbstractRGBDevice<M87KeyboardDeviceInfo>, IKeyboard
+public sealed class M87KeyboardDevice : AbstractRGBDevice<IKeyboardDeviceInfo>, IKeyboard
 {
     private const double KeyUnit = 19.0;
 
