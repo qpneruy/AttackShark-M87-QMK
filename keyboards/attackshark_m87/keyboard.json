@@ -6,7 +6,7 @@
     "development_board": "sn32f240b_shared_matrix",
     "diode_direction": "COL2ROW",
     "features": {
-        "bootmagic": true,
+        "bootmagic": false,
         "extrakey": true,
         "mousekey": false,
         "nkro": true,
@@ -131,8 +131,7 @@
             {"matrix": [4, 16], "x": 230, "y": 58, "flags": 4},
             {"matrix": [3, 14], "x": 204, "y": 46, "flags": 4},
             {"matrix": [3, 15], "x": 217, "y": 46, "flags": 4}
-        ],
-        "timeout": 600000
+        ]
     },
     "url": "https://attackshark.com",
     "usb": {

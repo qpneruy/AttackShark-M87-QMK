@@ -30,7 +30,7 @@ enum m87_custom_keycodes {
 #define M87_EECFG_AS_TIME_SHIFT    16
 #define M87_EECFG_AS_TIME_MASK     (0xFFu << M87_EECFG_AS_TIME_SHIFT)
 
-bool m87_eeconfig_update_masked(uint32_t value, uint32_t mask);
-void m87_load_settings(void);
-void m87_save_settings(void);
-void m87_refresh_hardware_indicators(void);
+bool    m87_eeconfig_update_masked(uint32_t value, uint32_t mask);
+uint8_t m87_load_settings(void);
+void    m87_save_settings(void);
+void    m87_refresh_hardware_indicators(void);

@@ -6,11 +6,18 @@
 #include <ch.h>
 #include <hal.h>
 
+#include "SN32F240B.h"
 #include "ch582f.h"
 #include "hfd2201kba.h"
-#include "hfd_anim.h"
 #include "keyboard.h"
 #include "matrix.h"
+#include "timer.h"
+
+#define WIRELESS_DISCONNECTED_ECO_MS 25000u
+#define WIRELESS_DISCONNECT_BLINK_MS 6000u
+
+bool    wireless_eco_enabled = true;
+uint8_t wireless_eco_mins    = M87_WIRELESS_ECO_DEFAULT_MINS;
 
 #define M87_LED_ANODES_P0_MASK       0xFF18u /* A3, A4, A8..A15 */
 #define M87_LED_ANODES_P1_MASK       0x459Fu /* B0..B4, B7, B8, B10, B14 */
@@ -32,37 +39,39 @@
 
 extern void last_matrix_activity_trigger(void);
 
-OSAL_IRQ_HANDLER(SN32_GPIOA_HANDLER) {
-    OSAL_IRQ_PROLOGUE();
-    SN_GPIO0->IE = 0u;
-    SN_GPIO0->IC = 0xFFFFu;
-    nvicDisableVector(SN32_GPIOA_NUMBER);
-    NVIC_ClearPendingIRQ(P0_IRQn);
-    OSAL_IRQ_EPILOGUE();
-}
-
-OSAL_IRQ_HANDLER(SN32_GPIOD_HANDLER) {
-    OSAL_IRQ_PROLOGUE();
-    SN_GPIO3->IE = 0u;
-    SN_GPIO3->IC = 0xFFFFu;
-    nvicDisableVector(SN32_GPIOD_NUMBER);
-    NVIC_ClearPendingIRQ(P3_IRQn);
-    OSAL_IRQ_EPILOGUE();
-}
-
 static void spin_delay(volatile uint32_t count) {
     while (count-- > 0u) {
         __NOP();
     }
 }
 
-static bool m87_any_key_pressed(void) {
+bool m87_any_key_pressed(void) {
     for (uint8_t row = 0; row < MATRIX_ROWS; row++) {
         if (matrix_get_row(row) != 0u) {
             return true;
         }
     }
     return false;
+}
+
+bool m87_wireless_eco_active(void) {
+    if (ch582f_get_mode() == M87_WIRED_MODE || ch582f_is_charging()) {
+        return false;
+    }
+    if (ch582f_critical_sleep_due()) {
+        return true;
+    }
+    if (!wireless_eco_enabled || ch582f_is_pairing()) {
+        return false;
+    }
+
+    uint32_t idle_ms = last_input_activity_elapsed();
+    if (ch582f_is_connected()) {
+        return idle_ms >= ((uint32_t)wireless_eco_mins * 60000u);
+    }
+
+    return (idle_ms >= WIRELESS_DISCONNECTED_ECO_MS) &&
+           (timer_elapsed32(ch582f_get_connected_time()) >= WIRELESS_DISCONNECT_BLINK_MS);
 }
 
 static bool m87_sleep_should_enter(void) {
@@ -72,12 +81,14 @@ static bool m87_sleep_should_enter(void) {
     if (!m87_wireless_eco_active()) {
         return false;
     }
-    if ((SN_GPIO0->DATA & (1u << PIN_VBUS)) != 0u || (SN_GPIO0->DATA & M87_SWITCH_P0_MASK) == M87_SWITCH_P0_MASK) {
+    if ((SN_GPIO0->DATA & M87_SWITCH_P0_MASK) == M87_SWITCH_P0_MASK) {
         return false;
     }
     return !m87_any_key_pressed();
 }
 
+// Executed inside chSysLock() (PRIMASK = 1): enabled NVIC IRQs wake __WFI() without
+// vectoring, and m87_disarm_wake_irqs() disables/clears them before chSysUnlock().
 static void m87_arm_wake_irqs(void) {
     SN_GPIO3->IS  &= ~M87_MATRIX_ROWS_P3_MASK;
     SN_GPIO3->IBS |= M87_MATRIX_ROWS_P3_MASK;
