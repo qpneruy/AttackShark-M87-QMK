@@ -93,11 +93,14 @@ static matrix_row_t row_shifter = MATRIX_ROW_SHIFTER;
 extern matrix_row_t  raw_matrix[MATRIX_ROWS];    // raw values
 extern matrix_row_t  matrix[MATRIX_ROWS];        // debounced values
 static matrix_row_t  shared_matrix[MATRIX_ROWS]; // scan values
-static volatile bool matrix_locked  = false;     // matrix update check
 static volatile bool matrix_scanned = false;
 #endif // SHARED MATRIX
 static const uint32_t periodticks                               = RGB_MATRIX_MAXIMUM_BRIGHTNESS;
+#if defined(ATTACKSHARK_M87_STRIP_MIRROR)
+static const uint32_t freq                                      = 600000; /* 48 MHz / 80 (psc = 79), exact HAL divisor */
+#else
 static const uint32_t freq                                      = (RGB_MATRIX_HUE_STEP * RGB_MATRIX_SAT_STEP * RGB_MATRIX_VAL_STEP * RGB_MATRIX_SPD_STEP * RGB_MATRIX_LED_PROCESS_LIMIT);
+#endif
 static const pin_t    led_row_pins[SN32F2XX_RGB_MATRIX_ROWS_HW] = SN32F2XX_RGB_MATRIX_ROW_PINS; // We expect a R,B,G order here
 static const pin_t    led_col_pins[SN32F2XX_RGB_MATRIX_COLS]    = SN32F2XX_RGB_MATRIX_COL_PINS;
 static RGB            led_state[SN32F2XX_LED_COUNT];     // led state buffer
@@ -130,13 +133,12 @@ bool matrix_can_read(void) {
 #    endif
 extern volatile uint8_t m87_led_zone_mask;
 
-#    define SN32F2XX_LED_MASK_BYTES ((SN32F2XX_LED_COUNT + 7) / 8)
-static uint8_t indicator_mask[SN32F2XX_LED_MASK_BYTES];
-static uint8_t indicator_mask_buf[SN32F2XX_LED_MASK_BYTES];
+static uint32_t indicator_mask;
+static uint32_t indicator_mask_buf;
 
 void sn32f2xx_mark_indicator_led(uint8_t index) {
-    if (index < SN32F2XX_LED_COUNT) {
-        indicator_mask_buf[index >> 3] |= (uint8_t)(1u << (index & 7u));
+    if (index < 32u) {
+        indicator_mask_buf |= (1u << index);
     }
 }
 #endif
@@ -149,19 +151,26 @@ static void rgb_callback(PWMDriver *pwmp);
 
 #if (defined(SN32F240B) || defined(SN32F240C))
 /* PWM configuration structure. We use timer CT16B1 with 24 channels. */
-static PWMConfig pwmcfg = {
-    freq,        /* PWM clock frequency. */
-    periodticks, /* PWM period = periodticks * (1 / CH_CFG_ST_FREQUENCY) ≈ 255 * (1 / 187500) ≈ 1.36 ms */
-    NULL,        /* RGB Callback */
+static const PWMConfig pwmcfg = {
+    freq,         /* PWM clock frequency. */
+    periodticks,  /* PWM period in ticks. */
+    rgb_callback, /* RGB Callback */
     {
-        /* Default all channels to disabled - Channels will be configured during init */
+        /* Channels configured directly via SN_PFPA / SN_CT16B1 in rgb_ch_ctrl() after pwmStart(). */
         [0 ... PWM_CHANNELS - 1] = {PWM_OUTPUT_DISABLED, NULL, 0},
     },
     0 /* HW dependent part.*/
 };
 
-static void rgb_ch_ctrl(PWMConfig *cfg) {
+static void rgb_ch_ctrl(void) {
     /* Enable PWM function, IOs and select the PWM modes for the LED pins */
+#    if (SN32F2XX_PWM_CONTROL == HARDWARE_PWM)
+    uint32_t pfpa     = 0;
+    uint32_t pwmctrl  = 0;
+    uint32_t pwmctrl2 = 0;
+    uint32_t pwmen    = 0;
+    uint32_t pwmioen  = 0;
+#    endif
 #    if (SN32F2XX_PWM_DIRECTION == COL2ROW)
     for (uint8_t i = 0; i < SN32F2XX_RGB_MATRIX_COLS; i++) {
 #        if (SN32F2XX_PWM_CONTROL == HARDWARE_PWM)
@@ -182,18 +191,36 @@ static void rgb_ch_ctrl(PWMConfig *cfg) {
         chan_row_order[i] = ch_idx;
 #    endif // SN32F2XX_PWM_DIRECTION
 #    if (SN32F2XX_PWM_CONTROL == HARDWARE_PWM)
-        cfg->channels[ch_idx].pfpamsk = pio_value > (PWM_CHANNELS - 1);
-        cfg->channels[ch_idx].mode    = SN32F2XX_PWM_OUTPUT_ACTIVE_LEVEL;
+        if (pio_value > (PWM_CHANNELS - 1)) {
+            pfpa |= (1u << ch_idx);
+        }
+#        if (SN32F2XX_PWM_OUTPUT_ACTIVE_LEVEL == SN32F2XX_PWM_OUTPUT_ACTIVE_HIGH)
+        if (ch_idx > 15) {
+            pwmctrl2 |= mskCT16_PWMnMODE_2(ch_idx);
+        } else {
+            pwmctrl |= mskCT16_PWMnMODE_2(ch_idx);
+        }
+#        endif
+        pwmen   |= mskCT16_PWMnEN_EN(ch_idx);
+        pwmioen |= mskCT16_PWMnIOEN_EN(ch_idx);
 #    endif // SN32F2XX_PWM_CONTROL
     }
-#if defined(ATTACKSHARK_M87_STRIP_MIRROR)
-    cfg->channels[22].mode = SN32F2XX_PWM_OUTPUT_ACTIVE_LEVEL;
-    cfg->channels[22].pfpamsk = 0; // B6 (Left) is PA
-    cfg->channels[1].mode = SN32F2XX_PWM_OUTPUT_ACTIVE_LEVEL;
-    cfg->channels[1].pfpamsk = 1;  // B9 (Right) is PB
-    cfg->channels[3].mode = SN32F2XX_PWM_OUTPUT_ACTIVE_LEVEL;
-    cfg->channels[3].pfpamsk = 1;  // B11 (Logo) is PB
-#endif
+#    if (SN32F2XX_PWM_CONTROL == HARDWARE_PWM)
+#        if defined(ATTACKSHARK_M87_STRIP_MIRROR)
+    pfpa    |= (1u << 1) | (1u << 3); // B6 (ch 22) is PA; B9 (ch 1) & B11 (ch 3) are PB
+#            if (SN32F2XX_PWM_OUTPUT_ACTIVE_LEVEL == SN32F2XX_PWM_OUTPUT_ACTIVE_HIGH)
+    pwmctrl2 |= mskCT16_PWMnMODE_2(22);
+    pwmctrl  |= mskCT16_PWMnMODE_2(1) | mskCT16_PWMnMODE_2(3);
+#            endif
+    pwmen   |= mskCT16_PWMnEN_EN(22) | mskCT16_PWMnEN_EN(1) | mskCT16_PWMnEN_EN(3);
+    pwmioen |= mskCT16_PWMnIOEN_EN(22) | mskCT16_PWMnIOEN_EN(1) | mskCT16_PWMnIOEN_EN(3);
+#        endif
+    SN_PFPA->CT16B1 = pfpa;
+    SN32_CT_PWM_SET(&PWMD1, pwm.PWMCTRL, pwmctrl);
+    SN32_CT_PWM_SET(&PWMD1, pwm.PWMCTRL2, pwmctrl2);
+    SN32_CT_PWM_SET(&PWMD1, pwm.PWMENB, pwmen);
+    SN32_CT_PWM_SET(&PWMD1, pwm.PWMIOENB, pwmioen);
+#    endif // SN32F2XX_PWM_CONTROL
 }
 #elif defined(SN32F260)
 /* PWM configuration structure. We use timer CT16B1 with 23 channels. */
@@ -315,49 +342,35 @@ static void rgb_ch_ctrl(void) {
 #endif // chip selection
 
 static void shared_matrix_rgb_enable(void) {
-#if !defined(SN32F260)
-    pwmcfg.callback = rgb_callback;
-#endif // SN32F260 needs static allocation
     pwmEnablePeriodicNotification(&PWMD1);
 }
 
 #if defined(SHARED_MATRIX)
-static void shared_matrix_scan_keys(matrix_row_t current_matrix[], uint8_t current_key, uint8_t last_key) {
+static void shared_matrix_scan_keys(matrix_row_t current_matrix[], uint8_t current_key) {
     // Scan the key matrix row or col, depending on DIODE_DIRECTION
-    static uint8_t first_scanned;
     if (!matrix_scanned) {
-        if (!matrix_locked) {
-            matrix_locked = true;
-            first_scanned = current_key;
-        } else {
-            if ((last_key != current_key) && (current_key == first_scanned)) {
-                matrix_locked = false;
-            }
-        }
-        if (matrix_locked) {
 #    if (DIODE_DIRECTION == COL2ROW)
 #        if (SN32F2XX_PWM_DIRECTION == DIODE_DIRECTION)
-            matrix_read_cols_on_row(current_matrix, current_key);
+        matrix_read_cols_on_row(current_matrix, current_key);
 #        else
-            // For each row...
-            for (uint8_t row_index = 0; row_index < ROWS_PER_HAND; row_index++) {
-                matrix_read_cols_on_row(current_matrix, row_index);
-            }
+        // For each row...
+        for (uint8_t row_index = 0; row_index < ROWS_PER_HAND; row_index++) {
+            matrix_read_cols_on_row(current_matrix, row_index);
+        }
 
 #        endif // DIODE_DIRECTION == SN32F2XX_PWM_DIRECTION
 #    elif (DIODE_DIRECTION == ROW2COL)
 #        if (SN32F2XX_PWM_DIRECTION == DIODE_DIRECTION)
-            matrix_read_rows_on_col(current_matrix, current_key, row_shifter);
+        matrix_read_rows_on_col(current_matrix, current_key, row_shifter);
 #        else
-            // For each col...
-            matrix_row_t row_shifter = MATRIX_ROW_SHIFTER;
-            for (uint8_t col_index = 0; col_index < MATRIX_COLS; col_index++, row_shifter <<= 1) {
-                matrix_read_rows_on_col(current_matrix, current_key, row_shifter);
-            }
+        // For each col...
+        matrix_row_t row_shifter = MATRIX_ROW_SHIFTER;
+        for (uint8_t col_index = 0; col_index < MATRIX_COLS; col_index++, row_shifter <<= 1) {
+            matrix_read_rows_on_col(current_matrix, current_key, row_shifter);
+        }
 #        endif // SN32F2XX_PWM_DIRECTION
 #    endif     // DIODE_DIRECTION
-            matrix_scanned = true;
-        }
+        matrix_scanned = true;
     }
 }
 #endif // SHARED_MATRIX
@@ -423,7 +436,9 @@ static void update_pwm_channels(PWMDriver *pwmp) {
     if (current_key_row < ROWS_PER_HAND) {
         shared_matrix_rgb_disable_output();
 #    if defined(SHARED_MATRIX)
-        shared_matrix_scan_keys(shared_matrix, current_key_row, last_key_row);
+        if (current_key_row != last_key_row) {
+            shared_matrix_scan_keys(shared_matrix, current_key_row);
+        }
 #    endif // SHARED_MATRIX
     }
 
@@ -452,7 +467,7 @@ static void update_pwm_channels(PWMDriver *pwmp) {
 #    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
             bool led_en = keylight_en ||
                           ((g_led_config.flags[led_index] & LED_FLAG_INDICATOR) != 0) ||
-                          ((indicator_mask[led_index >> 3] & (1u << (led_index & 7u))) != 0);
+                          (led_index < 32u && ((indicator_mask & (1u << led_index)) != 0u));
             if (led_en)
 #    endif
             {
@@ -467,7 +482,7 @@ static void update_pwm_channels(PWMDriver *pwmp) {
 #    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
             bool led_en = keylight_en ||
                           ((g_led_config.flags[led_index] & LED_FLAG_INDICATOR) != 0) ||
-                          ((indicator_mask[led_index >> 3] & (1u << (led_index & 7u))) != 0);
+                          (led_index < 32u && ((indicator_mask & (1u << led_index)) != 0u));
             if (led_en && non_zero) {
                 enable_pwm_output = true;
             }
@@ -503,30 +518,24 @@ static void update_pwm_channels(PWMDriver *pwmp) {
             enable_pwm_output = true;
         }
     } else {
-        pwmDisableChannelI(pwmp, 22);
-        pwmDisableChannelI(pwmp, 1);
-        SN_GPIO1->BSET = (1u << 6) | (1u << 9);
+        pwmEnableChannelI(pwmp, 22, 0);
+        pwmEnableChannelI(pwmp, 1, 0);
     }
 
     // 3. Logo strip (B11 - Channel 3): Normal RGB
+    uint8_t lg_duty = 0;
     if (lightbar_en) {
         uint8_t logo_idx = (current_key_row <= 1) ? g_led_config.matrix_co[3][14] :
                            ((current_key_row <= 3) ? g_led_config.matrix_co[3][15] : g_led_config.matrix_co[3][16]);
         if (logo_idx < SN32F2XX_LED_COUNT) {
-            RGB     lg_led  = led_state[logo_idx];
-            uint8_t lg_duty = (row_ch == 0) ? lg_led.b : ((row_ch == 1) ? lg_led.g : lg_led.r);
-            pwmEnableChannelI(pwmp, 3, lg_duty);
+            RGB lg_led = led_state[logo_idx];
+            lg_duty    = (row_ch == 0) ? lg_led.b : ((row_ch == 1) ? lg_led.g : lg_led.r);
             if (lg_duty != 0) {
                 enable_pwm_output = true;
             }
-        } else {
-            pwmDisableChannelI(pwmp, 3);
-            SN_GPIO1->BSET = (1u << 11);
         }
-    } else {
-        pwmDisableChannelI(pwmp, 3);
-        SN_GPIO1->BSET = (1u << 11);
     }
+    pwmEnableChannelI(pwmp, 3, lg_duty);
 #endif
 #if (SN32F2XX_PWM_CONTROL == HARDWARE_PWM)
     chSysUnlockFromISR();
@@ -595,7 +604,7 @@ static void update_pwm_channels(PWMDriver *pwmp) {
     if (current_key_col < MATRIX_COLS) {
         shared_matrix_rgb_disable_output();
 #    if defined(SHARED_MATRIX)
-        shared_matrix_scan_keys(shared_matrix, current_key_col, last_key_col);
+        shared_matrix_scan_keys(shared_matrix, current_key_col);
 #    endif // SHARED_MATRIX
     }
 
@@ -715,13 +724,6 @@ void sn32f2xx_init(void) {
     gpio_set_pin_output_push_pull(B11);
 #endif
 
-    // Determine which PWM channels we need to control
-#if (defined(SN32F240B) || defined(SN32F240C))
-    rgb_ch_ctrl(&pwmcfg);
-#elif defined(SN32F260)
-    rgb_ch_ctrl();
-#endif // chip selection
-
 #if defined(SHARED_MATRIX)
     // initialize matrix state: all keys off
     for (uint8_t i = 0; i < MATRIX_ROWS; i++) {
@@ -730,14 +732,13 @@ void sn32f2xx_init(void) {
 #endif // SHARED_MATRIX
 
     pwmStart(&PWMD1, &pwmcfg);
+    rgb_ch_ctrl();
     shared_matrix_rgb_enable();
 }
 
 void sn32f2xx_flush(void) {
 #if defined(ATTACKSHARK_M87_STRIP_MIRROR)
-    for (uint8_t i = 0; i < SN32F2XX_LED_MASK_BYTES; i++) {
-        indicator_mask[i] &= indicator_mask_buf[i];
-    }
+    indicator_mask &= indicator_mask_buf;
     __asm__ volatile("" ::: "memory");
 #endif
     if (led_state_buf_update_required) {
@@ -746,8 +747,8 @@ void sn32f2xx_flush(void) {
     }
 #if defined(ATTACKSHARK_M87_STRIP_MIRROR)
     __asm__ volatile("" ::: "memory");
-    memcpy(indicator_mask, indicator_mask_buf, sizeof(indicator_mask));
-    memset(indicator_mask_buf, 0, sizeof(indicator_mask_buf));
+    indicator_mask     = indicator_mask_buf;
+    indicator_mask_buf = 0u;
 #endif
 }
 

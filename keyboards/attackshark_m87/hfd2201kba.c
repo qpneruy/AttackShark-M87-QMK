@@ -1,21 +1,27 @@
 // Copyright 2026 HuuTinh (@qpneruy)
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <hal.h>
 #include "quantum.h"
 #include "ch582f.h"
 #include "hfd2201kba.h"
 #include "hfd_anim.h"
 #include "m87_sleep.h"
+#include "usb_main.h"
 #include "usb_util.h"
 #if defined(VIA_ENABLE)
 #    include "via.h"
 #endif
 
+#define M87_USB_REMOTE_WAKEUP_ENABLED (2u)
+
 static bool    last_usb_active = false;
+static bool    last_usb_susp   = false;
 static uint8_t last_led_bits   = 0xFF;
 
-static void update_hardware_indicators(void) {
-    uint8_t cur_leds = (host_keyboard_led_state().caps_lock ? 1 : 0) | (keymap_config.no_gui ? 2 : 0);
+static void update_hardware_indicators(bool blank) {
+    bool    hide_leds = blank || (ch582f_get_mode() != M87_WIRED_MODE && !ch582f_is_charging() && ch582f_is_low_battery());
+    uint8_t cur_leds  = hide_leds ? 0u : ((host_keyboard_led_state().caps_lock ? 1u : 0u) | (keymap_config.no_gui ? 2u : 0u));
     if (cur_leds != last_led_bits) {
         last_led_bits = cur_leds;
         if (cur_leds & 1) {
@@ -34,7 +40,7 @@ static void update_hardware_indicators(void) {
 
 void m87_refresh_hardware_indicators(void) {
     last_led_bits = 0xFF;
-    update_hardware_indicators();
+    update_hardware_indicators(last_usb_susp);
 }
 
 bool m87_eeconfig_update_masked(const uint32_t value, const uint32_t mask) {
@@ -50,9 +56,9 @@ bool m87_eeconfig_update_masked(const uint32_t value, const uint32_t mask) {
     return true;
 }
 
-void m87_load_settings(void) {
+uint8_t m87_load_settings(void) {
     if (!eeconfig_is_enabled()) {
-        return;
+        return 0;
     }
 
     uint32_t cfg   = eeconfig_read_kb();
@@ -60,7 +66,7 @@ void m87_load_settings(void) {
     if (cfg & M87_EECFG_SIDELIGHT_OFF) zones &= (uint8_t)~M87_ZONE_SIDELIGHT;
     if (cfg & M87_EECFG_LIGHTBAR_OFF)  zones &= (uint8_t)~M87_ZONE_LIGHTBAR;
     if (cfg & M87_EECFG_KEYLIGHT_OFF)  zones &= (uint8_t)~M87_ZONE_KEYLIGHT;
-    m87_led_zone_mask = zones;
+    m87_set_user_zone_mask(zones);
 
     m87_set_wireless_eco(!(cfg & M87_EECFG_WIRELESS_ECO_OFF));
     m87_set_wireless_eco_mins((uint8_t)((cfg >> M87_EECFG_ECO_MIN_SHIFT) & 0xFFu));
@@ -68,16 +74,29 @@ void m87_load_settings(void) {
 #if defined(AUTO_SHIFT_ENABLE)
     if (cfg & M87_EECFG_AUTOSHIFT_ON) {
         autoshift_enable();
+    } else {
+        autoshift_disable();
     }
     uint8_t as_timeout = (uint8_t)((cfg >> M87_EECFG_AS_TIME_SHIFT) & 0xFFu);
-    if (as_timeout >= 80) {
-        set_autoshift_timeout(as_timeout);
-    }
+    set_autoshift_timeout((as_timeout >= 80) ? as_timeout : AUTO_SHIFT_TIMEOUT);
 #endif
+    return (uint8_t)(cfg & M87_EECFG_BT_PRF_MASK);
+}
+
+void eeconfig_init_kb(void) {
+    eeconfig_update_kb(0);
+    m87_set_user_zone_mask(M87_ZONE_ALL);
+    m87_set_wireless_eco(true);
+    m87_set_wireless_eco_mins(M87_WIRELESS_ECO_DEFAULT_MINS);
+#if defined(AUTO_SHIFT_ENABLE)
+    autoshift_disable();
+    set_autoshift_timeout(AUTO_SHIFT_TIMEOUT);
+#endif
+    eeconfig_init_user();
 }
 
 void m87_save_settings(void) {
-    uint8_t  zones = m87_led_zone_mask;
+    uint8_t  zones = m87_get_user_zone_mask();
     uint32_t cfg   = 0;
 
     if (!(zones & M87_ZONE_SIDELIGHT)) cfg |= M87_EECFG_SIDELIGHT_OFF;
@@ -108,17 +127,26 @@ void keyboard_post_init_kb(void) {
     SN_GPIO0->MODE |= (1u << PIN_LED_CAPS) | (1u << PIN_LED_WINLOCK);
     SN_GPIO0->CFG  &= ~(CFG_MASK(PIN_LED_CAPS) | CFG_MASK(PIN_LED_WINLOCK));
 
-    m87_load_settings();
-    ch582f_init();
+    uint8_t bt_prf = m87_load_settings();
+    ch582f_init(bt_prf);
     hfd_anim_init();
-    update_hardware_indicators();
+    update_hardware_indicators(false);
 
     keyboard_post_init_user();
 }
 
 void housekeeping_task_kb(void) {
     ch582f_update();
-    update_hardware_indicators();
+
+    bool usb_susp = (ch582f_get_mode() == M87_WIRED_MODE && USB_DRIVER.state == USB_SUSPENDED);
+    if (usb_susp != last_usb_susp) {
+        last_usb_susp = usb_susp;
+        m87_set_usb_suspended(usb_susp);
+    }
+    if (usb_susp && (USB_DRIVER.status & M87_USB_REMOTE_WAKEUP_ENABLED) && m87_any_key_pressed()) {
+        usbWakeupHost(&USB_DRIVER);
+    }
+    update_hardware_indicators(usb_susp);
 
     bool cur_usb_active = usb_connected_state();
     if (cur_usb_active != last_usb_active) {
@@ -154,11 +182,13 @@ enum {
 };
 
 static inline void set_zone_bit(uint8_t bit, bool enable) {
+    uint8_t zones = m87_get_user_zone_mask();
     if (enable) {
-        m87_led_zone_mask |= bit;
+        zones |= bit;
     } else {
-        m87_led_zone_mask &= (uint8_t)~bit;
+        zones &= (uint8_t)~bit;
     }
+    m87_set_user_zone_mask(zones);
 }
 
 void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
@@ -174,11 +204,12 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
     }
 
     switch (*command_id) {
-        case id_custom_get_value:
+        case id_custom_get_value: {
+            uint8_t zones = m87_get_user_zone_mask();
             switch (value_id) {
-                case M87_VIA_KEYLIGHT:         value_data[0] = (m87_led_zone_mask & M87_ZONE_KEYLIGHT) ? 1 : 0; break;
-                case M87_VIA_SIDELIGHT:        value_data[0] = (m87_led_zone_mask & M87_ZONE_SIDELIGHT) ? 1 : 0; break;
-                case M87_VIA_LIGHTBAR:         value_data[0] = (m87_led_zone_mask & M87_ZONE_LIGHTBAR) ? 1 : 0; break;
+                case M87_VIA_KEYLIGHT:         value_data[0] = (zones & M87_ZONE_KEYLIGHT) ? 1 : 0; break;
+                case M87_VIA_SIDELIGHT:        value_data[0] = (zones & M87_ZONE_SIDELIGHT) ? 1 : 0; break;
+                case M87_VIA_LIGHTBAR:         value_data[0] = (zones & M87_ZONE_LIGHTBAR) ? 1 : 0; break;
                 case M87_VIA_WIRELESS_ECO:     value_data[0] = m87_get_wireless_eco() ? 1 : 0; break;
 #    if defined(AUTO_SHIFT_ENABLE)
                 case M87_VIA_AUTOSHIFT_ENABLE: value_data[0] = get_autoshift_state() ? 1 : 0; break;
@@ -194,6 +225,7 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                     break;
             }
             break;
+        }
 
         case id_custom_set_value:
             switch (value_id) {

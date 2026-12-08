@@ -223,11 +223,10 @@ bool REACTIVE_PRISM(effect_params_t *params) {
 
     RGB_MATRIX_USE_LIMITS(led_min, led_max);
 
-    uint8_t  spd      = qadd8(rgb_matrix_config.speed, 1);
-    uint16_t max_tick = 65535u / spd;
+    uint8_t spd = qadd8(rgb_matrix_config.speed, 1);
     for (uint8_t i = led_min; i < led_max; i++) {
         RGB_MATRIX_TEST_LED_FLAGS();
-        uint16_t tick = max_tick;
+        uint16_t tick = UINT16_MAX;
         for (int8_t j = g_last_hit_tracker.count - 1; j >= 0; j--) {
             if (g_last_hit_tracker.index[j] == i && g_last_hit_tracker.tick[j] < tick) {
                 tick = g_last_hit_tracker.tick[j];
@@ -235,7 +234,7 @@ bool REACTIVE_PRISM(effect_params_t *params) {
             }
         }
 
-        if (tick >= max_tick) {
+        if (tick == UINT16_MAX) {
             rgb_matrix_set_color(i, 0, 0, 0);
             continue;
         }

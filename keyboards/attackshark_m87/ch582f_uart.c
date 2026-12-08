@@ -7,6 +7,7 @@
 #include "wait.h"
 
 #define UART_LS_RDR  (1u << 0)
+#define UART_LS_ERR  0x1Eu /* OE | PE | FE | BI */
 #define UART_LS_THRE (1u << 5)
 #define UART_LS_TEMT (1u << 6)
 
@@ -35,17 +36,13 @@ void uart2_init(void) {
     wait_ms(10);
 }
 
-void uart2_write_buf_fast(const uint8_t *data, const uint8_t len) {
-    for (uint8_t i = 0; i < len; i++) {
-        uart2_write_byte_fast(data[i]);
+void uart2_write_buf_fast(const uint8_t *data, uint8_t len) {
+    for (uint8_t i = 0u; i < len; i++) {
+        uint32_t uart_timeout = 50000u;
+        while (!(SN_UART2->LS & UART_LS_THRE) && --uart_timeout) {
+        }
+        SN_UART2->TH = data[i];
     }
-}
-
-void uart2_write_byte_fast(const uint8_t b) {
-    uint32_t uart_timeout = 50000;
-    while (!(SN_UART2->LS & UART_LS_THRE) && --uart_timeout) {
-    }
-    SN_UART2->TH = b;
 }
 
 // Blocks (bounded) until the last stop bit has left the shifter.
@@ -55,9 +52,9 @@ void uart2_wait_tx_idle(void) {
     }
 }
 
-// Drops RX FIFO contents and any partially parsed frame.
+// Drops RX FIFO contents and any partially parsed frame without touching TX FIFO.
 void uart2_flush_rx(void) {
-    SN_UART2->FIFOCTRL = 0x07;
+    SN_UART2->FIFOCTRL = 0x01;
     for (uint8_t n = 0; n < 16u && (SN_UART2->LS & UART_LS_RDR); n++) {
         (void)SN_UART2->RB;
     }
@@ -65,11 +62,19 @@ void uart2_flush_rx(void) {
 }
 
 static bool uart2_read_byte_fast(uint8_t *b) {
-    if (SN_UART2->LS & UART_LS_RDR) {
-        *b = (uint8_t)(SN_UART2->RB & 0xFF);
+    for (;;) {
+        uint32_t ls = SN_UART2->LS;
+        if (!(ls & UART_LS_RDR)) {
+            return false;
+        }
+        uint8_t raw = (uint8_t)(SN_UART2->RB & 0xFFu);
+        if (ls & UART_LS_ERR) {
+            rx_idx = 0;
+            continue;
+        }
+        *b = raw;
         return true;
     }
-    return false;
 }
 
 bool uart2_poll_packet(uint8_t *header, uint8_t *param, bool *is_ack) {
@@ -101,7 +106,7 @@ bool uart2_poll_packet(uint8_t *header, uint8_t *param, bool *is_ack) {
             return true;
         }
 
-        if (cksum == (uint8_t)(hdr + prm)) {
+        if (hdr != CH582F_RX_HDR_ACK && cksum == (uint8_t)(hdr + prm)) {
             *header = hdr;
             *param  = prm;
             *is_ack = false;

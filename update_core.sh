@@ -14,17 +14,18 @@ git fetch https://github.com/SonixQMK/qmk_firmware.git sn32_develop
 echo "==> Synchronizing core engine directories..."
 git checkout FETCH_HEAD -- \
     quantum \
+    tmk_core \
     platforms \
     drivers/eeprom \
+    drivers/led \
     drivers/sensors \
     builddefs \
     data \
-    Makefile \
-    configure.mk
+    Makefile
 
-echo "==> Checking LED driver patches..."
+echo "==> Applying LED driver patches..."
 if [ -f patches/drivers_led_sn32f2xx.c.patch ]; then
-    patch -p1 -N < patches/drivers_led_sn32f2xx.c.patch || true
+    patch -p1 < patches/drivers_led_sn32f2xx.c.patch
 fi
 
 echo "==> Updating hardware submodules (ChibiOS / ChibiOS-Contrib / LUFA)..."

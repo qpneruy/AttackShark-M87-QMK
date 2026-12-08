@@ -6,7 +6,6 @@
 #include <stdint.h>
 
 void uart2_init(void);
-void uart2_write_byte_fast(uint8_t b);
 void uart2_write_buf_fast(const uint8_t *data, uint8_t len);
 void uart2_wait_tx_idle(void);
 void uart2_flush_rx(void);

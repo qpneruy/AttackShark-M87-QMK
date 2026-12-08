@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "quantum.h"
+#include <lib/lib8tion/lib8tion.h>
 #include "hfd_anim.h"
 #include "hfd2201kba.h"
 #include "ch582f.h"
@@ -22,10 +23,9 @@
 // 1. CONSTANTS & LOOKUP TABLES
 // ==========================================================================
 
-#define WIRELESS_ECO_DEFAULT_MINS    5
-#define WIRELESS_DISCONNECTED_ECO_MS 25000u
-#define WIRELESS_DISCONNECT_BLINK_MS 6000u
+#define M87_IDLE_TIMEOUT_MS          600000u
 #define RGB_MODE_COOLDOWN_MS         260
+#define BATTERY_SHOW_DURATION_MS     3000u
 #define BATTERY_POLL_INTERVAL_MS     300000u
 
 extern void last_matrix_activity_trigger(void);
@@ -41,33 +41,20 @@ extern void last_matrix_activity_trigger(void);
 #    define RGB_INERTIA_TICK_MS   10
 #endif
 
-#if defined(M87_WAVE_F8_ENABLE)
-/* Precomputed distance table from F8 (Index 8) for all LEDs (scaled 0..240) */
-static const uint8_t led_dist_f8[RGB_MATRIX_LED_COUNT] = {
-    182, 159, 137, 114,  91,  68,  46,  23,   0,  23,  46,  68,  91, 137, 159, 182,
-    185, 163, 140, 118,  96,  75,  56,  39,  32,  39,  56,  75,  96, 118, 140, 163, 185,
-    193, 172, 151, 130, 111,  93,  78,  67,  63,  64,  78,  93, 111, 130, 151, 172, 193,
-    204, 184, 165, 147, 130, 115, 103,  95,  93,  95, 103, 115, 147,
-    210, 185, 169, 154, 142, 133, 127, 124, 127, 133, 142, 169, 202,
-    240, 223, 208, 163, 163, 170, 181, 193, 208, 223, 240,
-    185,
-    209, 224,
-    177, 193
-};
-#endif
-
 // ==========================================================================
 // 2. STATE VARIABLES
 // ==========================================================================
 
 volatile uint8_t      m87_led_zone_mask       = M87_ZONE_ALL;
-static bool           wireless_eco_enabled    = true;
-static uint8_t        wireless_eco_mins       = WIRELESS_ECO_DEFAULT_MINS;
+static uint8_t        m87_user_zone_mask      = M87_ZONE_ALL;
+static bool           rgb_user_off            = false;
+static bool           usb_suspended           = false;
+static uint8_t        last_rgb_mode           = 0;
 static bool           battery_show_active     = false;
+static uint32_t       battery_show_start      = 0;
 static bool           was_charging            = false;
 static bool           was_connected           = false;
 static uint32_t       last_batt_poll_time     = 0;
-static deferred_token battery_hide_token      = INVALID_DEFERRED_TOKEN;
 static uint32_t       rgb_mode_cooldown_timer = 0;
 
 #if defined(RGB_MATRIX_ENABLE) && defined(RGB_MATRIX_KEYREACTIVE_ENABLED)
@@ -96,7 +83,7 @@ static deferred_token rgb_inertia_token       = INVALID_DEFERRED_TOKEN;
 // ==========================================================================
 
 #if defined(M87_WAVE_F8_ENABLE)
-static bool     expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now, const uint8_t *dist_lut, bool is_overlay);
+static bool     expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now, bool is_overlay);
 #endif
 
 #if defined(M87_RGB_INERTIA_ENABLE)
@@ -109,21 +96,12 @@ static uint8_t  step_toward_u8(uint8_t cur, uint8_t target, uint8_t step);
 #if defined(RGB_MATRIX_ENABLE)
 static void     render_battery_indicator(uint8_t led_min, uint8_t led_max);
 static void     render_battery_warn(uint8_t led_min, uint8_t led_max, uint32_t now, bool critical, bool low_batt);
-static void     render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t now, bool low_batt, bool eco_sleep);
+static void     render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t now, bool low_batt);
 #endif
 
 // ==========================================================================
 // DEFERRED EXECUTION CALLBACKS
 // ==========================================================================
-
-static uint32_t battery_hide_callback(uint32_t trigger_time, void *cb_arg) {
-    (void)trigger_time;
-    (void)cb_arg;
-
-    battery_show_active = false;
-    battery_hide_token  = INVALID_DEFERRED_TOKEN;
-    return 0;
-}
 
 #if defined(M87_RGB_INERTIA_ENABLE)
 static uint32_t rgb_inertia_callback(uint32_t trigger_time, void *cb_arg) {
@@ -155,43 +133,37 @@ static uint32_t rgb_inertia_callback(uint32_t trigger_time, void *cb_arg) {
 // 4. PUBLIC API & LIFECYCLE HOOKS
 // ==========================================================================
 
-bool m87_get_wireless_eco(void) {
-    return wireless_eco_enabled;
+static void m87_sync_led_zones(void) {
+    bool idle_blank   = (last_input_activity_elapsed() >= M87_IDLE_TIMEOUT_MS);
+    m87_led_zone_mask = (usb_suspended || rgb_user_off || idle_blank) ? 0u : m87_user_zone_mask;
 }
 
-void m87_set_wireless_eco(const bool enable) {
-    wireless_eco_enabled = enable;
+uint8_t m87_get_user_zone_mask(void) {
+    return m87_user_zone_mask;
 }
 
-uint8_t m87_get_wireless_eco_mins(void) {
-    return wireless_eco_mins;
+void m87_set_user_zone_mask(uint8_t mask) {
+    m87_user_zone_mask = mask & M87_ZONE_ALL;
+    m87_sync_led_zones();
 }
 
-void m87_set_wireless_eco_mins(const uint8_t mins) {
-    wireless_eco_mins = (mins >= 1 && mins <= 10) ? mins : WIRELESS_ECO_DEFAULT_MINS;
-}
-
-bool m87_wireless_eco_active(void) {
-    if (!wireless_eco_enabled || ch582f_get_mode() == M87_WIRED_MODE) {
-        return false;
-    }
-    if (ch582f_is_charging() || ch582f_is_pairing() || battery_show_active || power_on_wave_is_active()) {
-        return false;
-    }
-
-    uint32_t idle_ms = last_input_activity_elapsed();
-    if (ch582f_is_connected()) {
-        return idle_ms >= ((uint32_t)wireless_eco_mins * 60000u);
-    }
-
-    return (idle_ms >= WIRELESS_DISCONNECTED_ECO_MS) &&
-           (timer_elapsed32(ch582f_get_connected_time()) >= WIRELESS_DISCONNECT_BLINK_MS);
+void m87_set_usb_suspended(bool suspended) {
+    usb_suspended = suspended;
+    m87_sync_led_zones();
 }
 
 void hfd_anim_init(void) {
     was_charging        = ch582f_is_charging();
     was_connected       = ch582f_is_connected();
     last_batt_poll_time = timer_read32();
+#if defined(RGB_MATRIX_ENABLE)
+    if (!rgb_matrix_is_enabled()) {
+        rgb_user_off = true;
+        rgb_matrix_enable_noeeprom();
+    }
+    last_rgb_mode = rgb_matrix_config.mode;
+#endif
+    m87_sync_led_zones();
 #if defined(RGB_MATRIX_ENABLE) && defined(RGB_MATRIX_KEYREACTIVE_ENABLED)
     hfd_anim_reset_reactive_prism();
 #endif
@@ -204,6 +176,22 @@ void hfd_anim_init(void) {
 }
 
 void hfd_anim_task(void) {
+    if (battery_show_active && timer_elapsed32(battery_show_start) >= BATTERY_SHOW_DURATION_MS) {
+        battery_show_active = false;
+    }
+
+#if defined(RGB_MATRIX_ENABLE)
+    // Keep rgb_matrix enabled so status/battery indicators always render even when VIA selects Effect 0
+    if (!rgb_matrix_is_enabled()) {
+        rgb_matrix_enable_noeeprom();
+        rgb_user_off = true;
+    } else if (rgb_matrix_config.mode != last_rgb_mode) {
+        last_rgb_mode = rgb_matrix_config.mode;
+        rgb_user_off  = false;
+    }
+#endif
+    m87_sync_led_zones();
+
     bool is_charging  = ch582f_is_charging();
     bool is_connected = ch582f_is_connected();
     if (ch582f_get_mode() != M87_WIRED_MODE) {
@@ -277,9 +265,7 @@ bool hfd_anim_process_record(uint16_t keycode, keyrecord_t *record) {
             ch582f_poll_battery();
             last_batt_poll_time = timer_read32();
             battery_show_active = true;
-            if (!extend_deferred_exec(battery_hide_token, 3000)) {
-                battery_hide_token = defer_exec(3000, battery_hide_callback, NULL);
-            }
+            battery_show_start  = last_batt_poll_time;
             return false;
 
         case M87_RGB_SAVE:
@@ -293,21 +279,27 @@ bool hfd_anim_process_record(uint16_t keycode, keyrecord_t *record) {
         case SIDELIGHT_TOGG:
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
-                m87_led_zone_mask      ^= M87_ZONE_SIDELIGHT;
+                m87_user_zone_mask     ^= M87_ZONE_SIDELIGHT;
+                rgb_user_off            = false;
+                m87_sync_led_zones();
             }
             return false;
 
         case LIGHTBAR_TOGG:
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
-                m87_led_zone_mask      ^= M87_ZONE_LIGHTBAR;
+                m87_user_zone_mask     ^= M87_ZONE_LIGHTBAR;
+                rgb_user_off            = false;
+                m87_sync_led_zones();
             }
             return false;
 
         case KEYLIGHT_TOGG:
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
-                m87_led_zone_mask      ^= M87_ZONE_KEYLIGHT;
+                m87_user_zone_mask     ^= M87_ZONE_KEYLIGHT;
+                rgb_user_off            = false;
+                m87_sync_led_zones();
             }
             return false;
 
@@ -315,21 +307,28 @@ bool hfd_anim_process_record(uint16_t keycode, keyrecord_t *record) {
         case RM_NEXT:
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
+                rgb_user_off            = false;
                 rgb_matrix_step_noeeprom();
+                last_rgb_mode = rgb_matrix_config.mode;
+                m87_sync_led_zones();
             }
             return false;
 
         case RM_PREV:
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
+                rgb_user_off            = false;
                 rgb_matrix_step_reverse_noeeprom();
+                last_rgb_mode = rgb_matrix_config.mode;
+                m87_sync_led_zones();
             }
             return false;
 
         case RM_TOGG:
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
-                rgb_matrix_toggle_noeeprom();
+                rgb_user_off            = !rgb_user_off;
+                m87_sync_led_zones();
 #    if defined(M87_RGB_INERTIA_ENABLE)
                 rgb_inertia_sync();
 #    endif
@@ -395,16 +394,26 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
         return false;
     }
 
-    uint32_t now                = timer_read32();
-    bool     eco_sleep          = m87_wireless_eco_active();
-    bool     unplugged_wireless = (ch582f_get_mode() != M87_WIRED_MODE) && !ch582f_is_charging();
-    uint8_t  batt_pct           = ch582f_get_battery_level();
-    bool     low_batt           = unplugged_wireless && ch582f_is_low_battery();
-    bool     anim_running       = hfd_anim_is_running();
-    bool     show_batt          = (eco_sleep || low_batt || !anim_running) && battery_show_active;
-    bool     batt_warn          = unplugged_wireless && !eco_sleep && (!anim_running || low_batt) && (batt_pct < 30u || low_batt);
+    if (usb_suspended) {
+        for (uint8_t i = led_min; i < led_max; i++) {
+            rgb_matrix_set_color(i, 0, 0, 0);
+        }
+        return true;
+    }
 
-    if (eco_sleep || low_batt) {
+    uint32_t now = timer_read32();
+    if (battery_show_active && (now - battery_show_start) >= BATTERY_SHOW_DURATION_MS) {
+        battery_show_active = false;
+    }
+
+    bool    unplugged_wireless = (ch582f_get_mode() != M87_WIRED_MODE) && !ch582f_is_charging();
+    uint8_t batt_pct           = ch582f_get_battery_level();
+    bool    low_batt           = unplugged_wireless && ch582f_is_low_battery();
+    bool    anim_running       = hfd_anim_is_running();
+    bool    show_batt          = (low_batt || !anim_running) && battery_show_active;
+    bool    batt_warn          = unplugged_wireless && (!anim_running || low_batt) && (batt_pct < 30u || low_batt);
+
+    if (low_batt) {
         for (uint8_t i = led_min; i < led_max; i++) {
             rgb_matrix_set_color(i, 0, 0, 0);
         }
@@ -420,9 +429,9 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
         render_battery_warn(led_min, led_max, now, batt_pct < 15u, low_batt);
     }
 
-    render_wireless_indicator(led_min, led_max, now, low_batt, eco_sleep);
+    render_wireless_indicator(led_min, led_max, now, low_batt);
 
-    if (low_batt && !eco_sleep && M87_LED_ESC >= led_min && M87_LED_ESC < led_max) {
+    if (low_batt && M87_LED_ESC >= led_min && M87_LED_ESC < led_max) {
         rgb_matrix_set_color(M87_LED_ESC, ((now >> 9) & 1u) ? 255u : 0u, 0, 0);
 #if defined(ATTACKSHARK_M87_STRIP_MIRROR)
         sn32f2xx_mark_indicator_led(M87_LED_ESC);
@@ -456,7 +465,7 @@ uint8_t hfd_anim_get_reactive_delta(uint8_t led_index) {
 bool hfd_anim_render(uint8_t led_min, uint8_t led_max, uint32_t now) {
 #if defined(M87_WAVE_F8_ENABLE)
     if (wave_active) {
-        expand_effect_render(led_min, led_max, now, led_dist_f8, !allow_curtain_reveal);
+        expand_effect_render(led_min, led_max, now, !allow_curtain_reveal);
     }
 #else
     (void)led_min;
@@ -505,7 +514,16 @@ bool power_on_wave_is_active(void) {
 // ==========================================================================
 
 #if defined(M87_WAVE_F8_ENABLE)
-static bool expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now, const uint8_t *dist_lut, bool is_overlay) {
+static uint8_t f8_dist(uint8_t i) {
+    uint8_t x  = g_led_config.point[i].x;
+    uint8_t y  = g_led_config.point[i].y;
+    uint8_t dx = (x > 130u) ? (uint8_t)(x - 130u) : (uint8_t)(130u - x);
+    uint8_t dy = (y > 6u) ? (uint8_t)(y - 6u) : (uint8_t)(6u - y);
+    uint8_t d  = sqrt16((uint16_t)dx * dx + ((uint16_t)dy * dy << 2));
+    return (uint8_t)(((uint16_t)d * 348u) >> 8);
+}
+
+static bool expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now, bool is_overlay) {
     if (!(m87_led_zone_mask & M87_ZONE_KEYLIGHT)) {
         allow_curtain_reveal = false;
         wave_active          = false;
@@ -531,7 +549,7 @@ static bool expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now,
         uint16_t scale    = ((uint16_t)flash_t * max_val) >> 8;
 
         for (uint8_t i = led_min; i < led_max; i++) {
-            uint8_t d = dist_lut[i];
+            uint8_t d = f8_dist(i);
             if (d > core_rad) {
                 if (!is_overlay) {
                     rgb_matrix_set_color(i, 0, 0, 0);
@@ -560,7 +578,7 @@ static bool expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now,
     uint16_t front_rad  = reveal_rad + 64;
 
     for (uint8_t i = led_min; i < led_max; i++) {
-        uint8_t d = dist_lut[i];
+        uint8_t d = f8_dist(i);
 
         if (d < reveal_rad) {
             continue;
@@ -650,7 +668,7 @@ static void render_battery_warn(uint8_t led_min, uint8_t led_max, uint32_t now, 
     }
 }
 
-static void render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t now, bool low_batt, bool eco_sleep) {
+static void render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t now, bool low_batt) {
     if (M87_LED_MODE < led_min || M87_LED_MODE >= led_max) {
         return;
     }
@@ -693,7 +711,7 @@ static void render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t
         return;
     }
 
-    if (low_batt && !eco_sleep) {
+    if (low_batt) {
         rgb_matrix_set_color(M87_LED_MODE, ((now >> 9) & 1u) ? 255u : 0u, 0, 0);
     } else {
         rgb_matrix_set_color(M87_LED_MODE, 0, 0, 0);
