@@ -229,6 +229,9 @@ void m87_sleep_task(void) {
     SN_GPIO3->CFG   = (SN_GPIO3->CFG & ~M87_MATRIX_ROWS_P3_CFG_MASK) | M87_MATRIX_ROWS_P3_CFG_FLOAT;
     spin_delay(1000u);
 
+    nvicDisableVector(SN32_UART2_NUMBER);
+    NVIC_ClearPendingIRQ(UART2_IRQn);
+
     m87_arm_wake_irqs();
 
     /* Race-free check after arming wake IRQs */
@@ -239,6 +242,9 @@ void m87_sleep_task(void) {
     }
 
     m87_disarm_wake_irqs();
+
+    NVIC_ClearPendingIRQ(UART2_IRQn);
+    nvicEnableVector(SN32_UART2_NUMBER, 2u);
 
     /* Restore QMK matrix pins: rows OUTPUT HIGH first, then cols INPUT PULL-UP */
     SN_GPIO3->BSET  = M87_MATRIX_ROWS_P3_MASK;

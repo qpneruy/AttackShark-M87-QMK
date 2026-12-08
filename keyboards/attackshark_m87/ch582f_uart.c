@@ -2,20 +2,48 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ch582f_uart.h"
+#include <hal.h>
 #include "SN32F240B.h"
 #include "ch582f_protocol.h"
 #include "wait.h"
 
-#define UART_LS_RDR  (1u << 0)
-#define UART_LS_ERR  0x1Eu /* OE | PE | FE | BI */
-#define UART_LS_THRE (1u << 5)
-#define UART_LS_TEMT (1u << 6)
+#define UART_LS_RDR        (1u << 0)
+#define UART_LS_DATA_ERR   0x1Cu /* PE | FE | BI (OE does not corrupt current RB byte) */
+#define UART_LS_THRE       (1u << 5)
+#define UART_LS_TEMT       (1u << 6)
+#define UART_IE_RX         0x05u /* RDAIE | RLSIE */
+#define UART_RX_RING_SIZE  16u
+#define UART_UART2_IRQ_PRIO 2u
 
-static uint8_t rx_buf[3];
-static uint8_t rx_idx = 0;
+static uint8_t          rx_ring[UART_RX_RING_SIZE];
+static volatile uint8_t rx_head = 0u;
+static volatile uint8_t rx_tail = 0u;
+static uint8_t          rx_buf[3];
+static uint8_t          rx_idx = 0;
 
 static bool is_rx_header(uint8_t b);
 static bool uart2_read_byte_fast(uint8_t *b);
+
+OSAL_IRQ_HANDLER(SN32_UART2_HANDLER) {
+    OSAL_IRQ_PROLOGUE();
+    (void)SN_UART2->II;
+    for (;;) {
+        uint32_t ls = SN_UART2->LS;
+        if (!(ls & UART_LS_RDR)) {
+            break;
+        }
+        uint8_t raw = (uint8_t)(SN_UART2->RB & 0xFFu);
+        if (!(ls & UART_LS_DATA_ERR)) {
+            uint8_t head = rx_head;
+            uint8_t next = (uint8_t)((head + 1u) & (UART_RX_RING_SIZE - 1u));
+            if (next != rx_tail) {
+                rx_ring[head] = raw;
+                rx_head       = next;
+            }
+        }
+    }
+    OSAL_IRQ_EPILOGUE();
+}
 
 void uart2_init(void) {
     SN_SYS0->SWDCTRL  |= 1;
@@ -34,6 +62,18 @@ void uart2_init(void) {
     SN_GPIO0->MODE &= ~0x00000003;
     SN_GPIO0->CFG  &= ~0x0000000F;
     wait_ms(10);
+
+    for (uint8_t n = 0; n < 16u && (SN_UART2->LS & UART_LS_RDR); n++) {
+        (void)SN_UART2->RB;
+    }
+    (void)SN_UART2->II;
+    rx_head = 0u;
+    rx_tail = 0u;
+    rx_idx  = 0u;
+
+    SN_UART2->IE = UART_IE_RX;
+    NVIC_ClearPendingIRQ(UART2_IRQn);
+    nvicEnableVector(SN32_UART2_NUMBER, UART_UART2_IRQ_PRIO);
 }
 
 void uart2_write_buf_fast(const uint8_t *data, uint8_t len) {
@@ -54,27 +94,27 @@ void uart2_wait_tx_idle(void) {
 
 // Drops RX FIFO contents and any partially parsed frame without touching TX FIFO.
 void uart2_flush_rx(void) {
+    osalSysLock();
     SN_UART2->FIFOCTRL = 0x01;
     for (uint8_t n = 0; n < 16u && (SN_UART2->LS & UART_LS_RDR); n++) {
         (void)SN_UART2->RB;
     }
-    rx_idx = 0;
+    (void)SN_UART2->II;
+    NVIC_ClearPendingIRQ(UART2_IRQn);
+    rx_head = 0u;
+    rx_tail = 0u;
+    rx_idx  = 0;
+    osalSysUnlock();
 }
 
 static bool uart2_read_byte_fast(uint8_t *b) {
-    for (;;) {
-        uint32_t ls = SN_UART2->LS;
-        if (!(ls & UART_LS_RDR)) {
-            return false;
-        }
-        uint8_t raw = (uint8_t)(SN_UART2->RB & 0xFFu);
-        if (ls & UART_LS_ERR) {
-            rx_idx = 0;
-            continue;
-        }
-        *b = raw;
-        return true;
+    uint8_t tail = rx_tail;
+    if (tail == rx_head) {
+        return false;
     }
+    *b      = rx_ring[tail];
+    rx_tail = (uint8_t)((tail + 1u) & (UART_RX_RING_SIZE - 1u));
+    return true;
 }
 
 bool uart2_poll_packet(uint8_t *header, uint8_t *param, bool *is_ack) {
