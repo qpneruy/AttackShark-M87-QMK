@@ -132,6 +132,6 @@ public sealed class M87KeyboardDevice : AbstractRGBDevice<IKeyboardDeviceInfo>, 
         : base(new M87KeyboardDeviceInfo(), updateQueue)
     {
         foreach ((int index, LedId id, double x, double y, double w) in LedLayout)
-            AddLed(id, new Point(x * KeyUnit, y * KeyUnit), new Size(w * KeyUnit, KeyUnit), index);
+            AddLed(id, new Point((float)(x * KeyUnit), (float)(y * KeyUnit)), new Size((float)(w * KeyUnit), (float)KeyUnit), index);
     }
 }
