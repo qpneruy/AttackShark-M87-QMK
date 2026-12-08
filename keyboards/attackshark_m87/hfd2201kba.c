@@ -11,6 +11,9 @@
 #include "usb_util.h"
 #if defined(VIA_ENABLE)
 #    include "via.h"
+#    if defined(RGB_MATRIX_ENABLE)
+#        include "raw_hid.h"
+#    endif
 #endif
 
 #define M87_USB_REMOTE_WAKEUP_ENABLED (2u)
@@ -263,4 +266,110 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
             break;
     }
 }
+
+#    if defined(RGB_MATRIX_ENABLE)
+enum {
+    SRGB_CMD_GET_QMK_VERSION     = 0x21,
+    SRGB_CMD_GET_PROTO_VERSION   = 0x22,
+    SRGB_CMD_GET_UNIQUE_ID       = 0x23,
+    SRGB_CMD_STREAM_RGB_DATA     = 0x24,
+    SRGB_CMD_MODE_ENABLE         = 0x25,
+    SRGB_CMD_MODE_DISABLE        = 0x26,
+    SRGB_CMD_GET_TOTAL_LEDS      = 0x27,
+    SRGB_CMD_GET_FIRMWARE_TYPE   = 0x28,
+    SRGB_ERR_LED_BOUNDS          = 253,
+    SRGB_ERR_LED_COUNT           = 254,
+};
+
+bool via_command_kb(uint8_t *data, uint8_t length) {
+    uint8_t cmd = data[0];
+    if (cmd < SRGB_CMD_GET_QMK_VERSION || cmd > SRGB_CMD_GET_FIRMWARE_TYPE) {
+        return false;
+    }
+
+    uint8_t reply[32] = {0};
+    switch (cmd) {
+        case SRGB_CMD_GET_QMK_VERSION:
+            reply[0] = cmd;
+            reply[1] = 0;
+            reply[2] = 29;
+            reply[3] = 0;
+            raw_hid_send(reply, sizeof(reply));
+            return true;
+
+        case SRGB_CMD_GET_PROTO_VERSION:
+            reply[0] = cmd;
+            reply[1] = 1;
+            reply[2] = 0;
+            reply[3] = 6;
+            raw_hid_send(reply, sizeof(reply));
+            return true;
+
+        case SRGB_CMD_GET_UNIQUE_ID:
+            reply[0] = cmd;
+            reply[1] = 0x4Du;
+            reply[2] = 0x87u;
+            reply[3] = 0x01u;
+            raw_hid_send(reply, sizeof(reply));
+            return true;
+
+        case SRGB_CMD_GET_TOTAL_LEDS:
+            reply[0] = cmd;
+            reply[1] = RGB_MATRIX_LED_COUNT;
+            raw_hid_send(reply, sizeof(reply));
+            return true;
+
+        case SRGB_CMD_GET_FIRMWARE_TYPE:
+            reply[0] = cmd;
+            reply[1] = 2;
+            raw_hid_send(reply, sizeof(reply));
+            return true;
+
+        case SRGB_CMD_MODE_ENABLE:
+            m87_direct_rgb_set_active(true);
+            return true;
+
+        case SRGB_CMD_MODE_DISABLE:
+            m87_direct_rgb_set_active(false);
+            return true;
+
+        case SRGB_CMD_STREAM_RGB_DATA: {
+            if (length < 3u) {
+                return true;
+            }
+            uint8_t idx   = data[1];
+            uint8_t count = data[2];
+            if (count > 9u || (uint16_t)(3u + count * 3u) > length) {
+                reply[1] = SRGB_ERR_LED_COUNT;
+                raw_hid_send(reply, sizeof(reply));
+                return true;
+            }
+            if ((uint16_t)idx + count > RGB_MATRIX_LED_COUNT) {
+                reply[1] = SRGB_ERR_LED_BOUNDS;
+                raw_hid_send(reply, sizeof(reply));
+                return true;
+            }
+            if (ch582f_get_mode() != M87_WIRED_MODE) {
+                return true;
+            }
+            if (!m87_direct_rgb_is_active()) {
+                m87_direct_rgb_set_active(true);
+                if (!m87_direct_rgb_is_active()) {
+                    return true;
+                }
+            } else {
+                m87_direct_rgb_touch();
+            }
+            for (uint8_t i = 0u; i < count; i++) {
+                uint8_t off = (uint8_t)(3u + i * 3u);
+                rgb_matrix_set_color((uint8_t)(idx + i), data[off], data[off + 1u], data[off + 2u]);
+            }
+            return true;
+        }
+
+        default:
+            return false;
+    }
+}
+#    endif
 #endif

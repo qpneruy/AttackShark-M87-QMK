@@ -12,6 +12,9 @@ extern volatile uint8_t m87_led_zone_mask;
 uint8_t m87_get_user_zone_mask(void);
 void    m87_set_user_zone_mask(uint8_t mask);
 void    m87_set_usb_suspended(bool suspended);
+bool    m87_direct_rgb_is_active(void);
+void    m87_direct_rgb_set_active(bool enable);
+void    m87_direct_rgb_touch(void);
 
 void    hfd_anim_init(void);
 void    hfd_anim_task(void);

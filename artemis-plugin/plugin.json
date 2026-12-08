@@ -1,0 +1,10 @@
+{
+  "Guid": "e9a4c2d1-7b38-4f62-a19d-5c8e3f2a0b87",
+  "MinimumVersion": "1.2025.1222.3",
+  "Name": "AttackShark M87",
+  "Author": "AttackShark-M87-QMK",
+  "Description": "Direct USB Raw HID RGB device provider for AttackShark M87 QMK firmware.",
+  "Version": "1.0.0",
+  "Main": "Artemis.Plugins.Devices.AttackSharkM87.dll",
+  "AutoEnableFeatures": true
+}

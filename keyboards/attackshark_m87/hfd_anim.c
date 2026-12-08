@@ -24,6 +24,7 @@
 // ==========================================================================
 
 #define M87_IDLE_TIMEOUT_MS          600000u
+#define M87_DIRECT_RGB_TIMEOUT_MS    3000u
 #define RGB_MODE_COOLDOWN_MS         260
 #define BATTERY_SHOW_DURATION_MS     3000u
 #define BATTERY_POLL_INTERVAL_MS     300000u
@@ -49,6 +50,9 @@ volatile uint8_t      m87_led_zone_mask       = M87_ZONE_ALL;
 static uint8_t        m87_user_zone_mask      = M87_ZONE_ALL;
 static bool           rgb_user_off            = false;
 static bool           usb_suspended           = false;
+static bool           direct_rgb_active       = false;
+static uint8_t        saved_rgb_mode          = 0;
+static uint32_t       direct_rgb_last_ms      = 0;
 static uint8_t        last_rgb_mode           = 0;
 static bool           battery_show_active     = false;
 static uint32_t       battery_show_start      = 0;
@@ -134,8 +138,46 @@ static uint32_t rgb_inertia_callback(uint32_t trigger_time, void *cb_arg) {
 // ==========================================================================
 
 static void m87_sync_led_zones(void) {
-    bool idle_blank   = (last_input_activity_elapsed() >= M87_IDLE_TIMEOUT_MS);
-    m87_led_zone_mask = (usb_suspended || rgb_user_off || idle_blank) ? 0u : m87_user_zone_mask;
+    bool idle_blank   = !direct_rgb_active && (last_input_activity_elapsed() >= M87_IDLE_TIMEOUT_MS);
+    m87_led_zone_mask = (usb_suspended || (!direct_rgb_active && rgb_user_off) || idle_blank) ? 0u : m87_user_zone_mask;
+}
+
+bool m87_direct_rgb_is_active(void) {
+    return direct_rgb_active;
+}
+
+void m87_direct_rgb_touch(void) {
+    direct_rgb_last_ms = timer_read32();
+}
+
+void m87_direct_rgb_set_active(bool enable) {
+#if defined(RGB_MATRIX_ENABLE)
+    if (enable) {
+        if (ch582f_get_mode() != M87_WIRED_MODE || usb_suspended) {
+            return;
+        }
+        if (!direct_rgb_active) {
+            if (rgb_matrix_config.mode != RGB_MATRIX_CUSTOM_DIRECT_STREAM) {
+                saved_rgb_mode = rgb_matrix_config.mode;
+            }
+            direct_rgb_active = true;
+            rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_DIRECT_STREAM);
+            last_rgb_mode = rgb_matrix_config.mode;
+        }
+        direct_rgb_last_ms = timer_read32();
+        m87_sync_led_zones();
+    } else if (direct_rgb_active) {
+        direct_rgb_active = false;
+        if (rgb_matrix_config.mode == RGB_MATRIX_CUSTOM_DIRECT_STREAM && saved_rgb_mode != 0u &&
+            saved_rgb_mode != RGB_MATRIX_CUSTOM_DIRECT_STREAM) {
+            rgb_matrix_mode_noeeprom(saved_rgb_mode);
+        }
+        last_rgb_mode = rgb_matrix_config.mode;
+        m87_sync_led_zones();
+    }
+#else
+    (void)enable;
+#endif
 }
 
 uint8_t m87_get_user_zone_mask(void) {
@@ -181,6 +223,15 @@ void hfd_anim_task(void) {
     }
 
 #if defined(RGB_MATRIX_ENABLE)
+    if (direct_rgb_active) {
+        if (rgb_matrix_config.mode != RGB_MATRIX_CUSTOM_DIRECT_STREAM) {
+            direct_rgb_active = false;
+        } else if (ch582f_get_mode() != M87_WIRED_MODE || usb_suspended ||
+                   timer_elapsed32(direct_rgb_last_ms) >= M87_DIRECT_RGB_TIMEOUT_MS) {
+            m87_direct_rgb_set_active(false);
+        }
+    }
+
     // Keep rgb_matrix enabled so status/battery indicators always render even when VIA selects Effect 0
     if (!rgb_matrix_is_enabled()) {
         rgb_matrix_enable_noeeprom();
@@ -308,7 +359,13 @@ bool hfd_anim_process_record(uint16_t keycode, keyrecord_t *record) {
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
                 rgb_user_off            = false;
+                if (direct_rgb_active) {
+                    m87_direct_rgb_set_active(false);
+                }
                 rgb_matrix_step_noeeprom();
+                if (rgb_matrix_config.mode == RGB_MATRIX_CUSTOM_DIRECT_STREAM) {
+                    rgb_matrix_step_noeeprom();
+                }
                 last_rgb_mode = rgb_matrix_config.mode;
                 m87_sync_led_zones();
             }
@@ -318,7 +375,13 @@ bool hfd_anim_process_record(uint16_t keycode, keyrecord_t *record) {
             if (can_mode_step) {
                 rgb_mode_cooldown_timer = timer_read32();
                 rgb_user_off            = false;
+                if (direct_rgb_active) {
+                    m87_direct_rgb_set_active(false);
+                }
                 rgb_matrix_step_reverse_noeeprom();
+                if (rgb_matrix_config.mode == RGB_MATRIX_CUSTOM_DIRECT_STREAM) {
+                    rgb_matrix_step_reverse_noeeprom();
+                }
                 last_rgb_mode = rgb_matrix_config.mode;
                 m87_sync_led_zones();
             }
@@ -675,7 +738,9 @@ static void render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t
 
     connect_mode_t cur_mode = ch582f_get_mode();
     if (cur_mode != M87_BT_MODE && cur_mode != M87_24G_MODE) {
-        rgb_matrix_set_color(M87_LED_MODE, 0, 0, 0);
+        if (!direct_rgb_active) {
+            rgb_matrix_set_color(M87_LED_MODE, 0, 0, 0);
+        }
         return;
     }
 

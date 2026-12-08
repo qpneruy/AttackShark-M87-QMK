@@ -12,6 +12,7 @@ RGB_MATRIX_EFFECT(METEOR_SHOWER)
 #ifdef RGB_MATRIX_KEYREACTIVE_ENABLED
 RGB_MATRIX_EFFECT(REACTIVE_PRISM)
 #endif
+RGB_MATRIX_EFFECT(DIRECT_STREAM)
 
 #ifdef RGB_MATRIX_CUSTOM_EFFECT_IMPLS
 
@@ -257,5 +258,13 @@ bool REACTIVE_PRISM(effect_params_t *params) {
     return rgb_matrix_check_finished_leds(led_max);
 }
 #endif // RGB_MATRIX_KEYREACTIVE_ENABLED
+
+// ============================================================================
+// 8. DIRECT STREAM (PC Real-Time Raw HID Framebuffer Pass-Through)
+// ============================================================================
+bool DIRECT_STREAM(effect_params_t *params) {
+    (void)params;
+    return false;
+}
 
 #endif // RGB_MATRIX_CUSTOM_EFFECT_IMPLS

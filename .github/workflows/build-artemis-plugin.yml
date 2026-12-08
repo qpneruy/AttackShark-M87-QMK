@@ -1,0 +1,40 @@
+name: Build Artemis M87 Plugin
+
+on:
+  push:
+    paths:
+      - 'artemis-plugin/**'
+      - '.github/workflows/build-artemis-plugin.yml'
+  pull_request:
+    paths:
+      - 'artemis-plugin/**'
+      - '.github/workflows/build-artemis-plugin.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build Artemis plugin (Release)
+        run: dotnet build artemis-plugin/Artemis.Plugins.Devices.AttackSharkM87.csproj -c Release -o dist/AttackSharkM87
+
+      - name: Package plugin zip
+        run: |
+          cd dist/AttackSharkM87
+          zip -r ../../Artemis.Plugins.Devices.AttackSharkM87.zip .
+
+      - name: Upload plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Artemis.Plugins.Devices.AttackSharkM87
+          path: Artemis.Plugins.Devices.AttackSharkM87.zip
+          if-no-files-found: error
