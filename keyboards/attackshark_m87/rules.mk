@@ -9,6 +9,7 @@ SRC += hfd_anim.c
 SRC += ch582f.c
 SRC += ch582f_uart.c
 SRC += m87_sleep.c
+SRC += m87_socd.c
 
 # Guard SN32F248BF wear-leveling EEPROM backing store at 0xF7C0..0xFFBF (63,424 B ceiling)
 M87_FLASH_CEILING := 63424

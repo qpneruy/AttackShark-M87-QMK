@@ -42,6 +42,11 @@
       "name": "Save RGB to EEPROM",
       "title": "M87_RGB_SAVE",
       "shortName": "RGBSav"
+    },
+    {
+      "name": "Toggle Snap Tap (SOCD)",
+      "title": "SOCD_TOGG",
+      "shortName": "SnapTp"
     }
   ],
   "matrix": {
@@ -387,7 +392,7 @@
       "label": "M87 Settings",
       "content": [
         {
-          "label": "LED Zones & Wireless Eco",
+          "label": "General Settings",
           "content": [
             {
               "label": "Keylight",
@@ -405,6 +410,23 @@
               "content": ["id_m87_lightbar", 0, 3]
             },
             {
+              "label": "Enable Auto Shift",
+              "type": "toggle",
+              "content": ["id_m87_autoshift_enable", 0, 5]
+            },
+            {
+              "showIf": "{id_m87_autoshift_enable} == 1",
+              "label": "Auto Shift Timeout (ms)",
+              "type": "range",
+              "options": [80, 255],
+              "content": ["id_m87_autoshift_timeout", 0, 6]
+            }
+          ]
+        },
+        {
+          "label": "Wireless Power",
+          "content": [
+            {
               "label": "Wireless Battery Saver",
               "type": "toggle",
               "content": ["id_m87_wireless_eco", 0, 4]
@@ -419,19 +441,46 @@
           ]
         },
         {
-          "label": "Auto Shift",
+          "label": "Snap Tap (SOCD)",
           "content": [
             {
-              "label": "Enable Auto Shift",
+              "label": "Enable Snap Tap (SOCD)",
               "type": "toggle",
-              "content": ["id_m87_autoshift_enable", 0, 5]
+              "content": ["id_m87_socd_enable", 0, 8]
             },
             {
-              "showIf": "{id_m87_autoshift_enable} == 1",
-              "label": "Auto Shift Timeout (ms)",
-              "type": "range",
-              "options": [80, 255],
-              "content": ["id_m87_autoshift_timeout", 0, 6]
+              "showIf": "{id_m87_socd_enable} == 1",
+              "label": "Resolution Mode",
+              "type": "dropdown",
+              "options": [
+                ["Last Input (Snap Tap)", 0],
+                ["Neutral (Cancel Both)", 1]
+              ],
+              "content": ["id_m87_socd_mode", 0, 9]
+            },
+            {
+              "showIf": "{id_m87_socd_enable} == 1",
+              "label": "A / D Pair",
+              "type": "toggle",
+              "content": ["id_m87_socd_pair_ad", 0, 10]
+            },
+            {
+              "showIf": "{id_m87_socd_enable} == 1",
+              "label": "W / S Pair",
+              "type": "toggle",
+              "content": ["id_m87_socd_pair_ws", 0, 11]
+            },
+            {
+              "showIf": "{id_m87_socd_enable} == 1",
+              "label": "Left / Right Pair",
+              "type": "toggle",
+              "content": ["id_m87_socd_pair_lr", 0, 12]
+            },
+            {
+              "showIf": "{id_m87_socd_enable} == 1",
+              "label": "Up / Down Pair",
+              "type": "toggle",
+              "content": ["id_m87_socd_pair_ud", 0, 13]
             }
           ]
         }

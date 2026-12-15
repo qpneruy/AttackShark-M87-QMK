@@ -7,6 +7,7 @@
 #include "hfd2201kba.h"
 #include "hfd_anim.h"
 #include "m87_sleep.h"
+#include "m87_socd.h"
 #include "usb_main.h"
 #include "usb_util.h"
 #if defined(VIA_ENABLE)
@@ -80,6 +81,16 @@ uint8_t m87_load_settings(void) {
     uint8_t as_timeout = (uint8_t)((cfg >> M87_EECFG_AS_TIME_SHIFT) & 0xFFu);
     set_autoshift_timeout((as_timeout >= 80) ? as_timeout : AUTO_SHIFT_TIMEOUT);
 #endif
+
+    uint8_t socd_groups = M87_SOCD_GROUP_DEFAULT;
+    if (cfg & M87_EECFG_SOCD_AD_OFF) socd_groups &= (uint8_t)~M87_SOCD_GROUP_AD;
+    if (cfg & M87_EECFG_SOCD_WS_OFF) socd_groups &= (uint8_t)~M87_SOCD_GROUP_WS;
+    if (cfg & M87_EECFG_SOCD_LR_ON)  socd_groups |= M87_SOCD_GROUP_LR;
+    if (cfg & M87_EECFG_SOCD_UD_ON)  socd_groups |= M87_SOCD_GROUP_UD;
+    m87_socd_set_groups(socd_groups);
+    m87_socd_set_mode((cfg & M87_EECFG_SOCD_NEUTRAL) ? M87_SOCD_MODE_NEUTRAL : M87_SOCD_MODE_LAST_INPUT);
+    m87_socd_set_enabled((cfg & M87_EECFG_SOCD_ON) != 0u);
+
     return (uint8_t)(cfg & M87_EECFG_BT_PRF_MASK);
 }
 
@@ -92,12 +103,16 @@ void eeconfig_init_kb(void) {
     autoshift_disable();
     set_autoshift_timeout(AUTO_SHIFT_TIMEOUT);
 #endif
+    m87_socd_set_enabled(false);
+    m87_socd_set_mode(M87_SOCD_MODE_LAST_INPUT);
+    m87_socd_set_groups(M87_SOCD_GROUP_DEFAULT);
     eeconfig_init_user();
 }
 
 void m87_save_settings(void) {
-    uint8_t  zones = m87_get_user_zone_mask();
-    uint32_t cfg   = 0;
+    uint8_t  zones       = m87_get_user_zone_mask();
+    uint8_t  socd_groups = m87_socd_get_groups();
+    uint32_t cfg         = 0;
 
     if (!(zones & M87_ZONE_SIDELIGHT)) cfg |= M87_EECFG_SIDELIGHT_OFF;
     if (!(zones & M87_ZONE_LIGHTBAR))  cfg |= M87_EECFG_LIGHTBAR_OFF;
@@ -114,9 +129,19 @@ void m87_save_settings(void) {
     cfg |= ((uint32_t)as_byte << M87_EECFG_AS_TIME_SHIFT);
 #endif
 
+    if (m87_socd_get_enabled())                               cfg |= M87_EECFG_SOCD_ON;
+    if (m87_socd_get_mode() == M87_SOCD_MODE_NEUTRAL)         cfg |= M87_EECFG_SOCD_NEUTRAL;
+    if (!(socd_groups & M87_SOCD_GROUP_AD))                   cfg |= M87_EECFG_SOCD_AD_OFF;
+    if (!(socd_groups & M87_SOCD_GROUP_WS))                   cfg |= M87_EECFG_SOCD_WS_OFF;
+    if (socd_groups & M87_SOCD_GROUP_LR)                      cfg |= M87_EECFG_SOCD_LR_ON;
+    if (socd_groups & M87_SOCD_GROUP_UD)                      cfg |= M87_EECFG_SOCD_UD_ON;
+
     const uint32_t mask = M87_EECFG_SIDELIGHT_OFF | M87_EECFG_LIGHTBAR_OFF | M87_EECFG_KEYLIGHT_OFF |
                           M87_EECFG_WIRELESS_ECO_OFF | M87_EECFG_ECO_MIN_MASK |
-                          M87_EECFG_AUTOSHIFT_ON | M87_EECFG_AS_TIME_MASK;
+                          M87_EECFG_AUTOSHIFT_ON | M87_EECFG_AS_TIME_MASK |
+                          M87_EECFG_SOCD_ON | M87_EECFG_SOCD_NEUTRAL |
+                          M87_EECFG_SOCD_AD_OFF | M87_EECFG_SOCD_WS_OFF |
+                          M87_EECFG_SOCD_LR_ON | M87_EECFG_SOCD_UD_ON;
     m87_eeconfig_update_masked(cfg, mask);
 }
 
@@ -142,6 +167,9 @@ void housekeeping_task_kb(void) {
     if (usb_susp != last_usb_susp) {
         last_usb_susp = usb_susp;
         m87_set_usb_suspended(usb_susp);
+        if (usb_susp) {
+            m87_socd_clear_state();
+        }
     }
     if (usb_susp && (USB_DRIVER.status & M87_USB_REMOTE_WAKEUP_ENABLED) && m87_any_key_pressed()) {
         usbWakeupHost(&USB_DRIVER);
@@ -163,11 +191,12 @@ void housekeeping_task_kb(void) {
 }
 
 bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
-    if (!process_record_user(keycode, record) || !ch582f_process_record(keycode, record)) {
+    if (!process_record_user(keycode, record) || !ch582f_process_record(keycode, record) ||
+        !hfd_anim_process_record(keycode, record)) {
         return false;
     }
 
-    return hfd_anim_process_record(keycode, record);
+    return m87_socd_process_record(keycode, record);
 }
 
 #if defined(VIA_ENABLE)
@@ -178,7 +207,13 @@ enum {
     M87_VIA_WIRELESS_ECO,
     M87_VIA_AUTOSHIFT_ENABLE,
     M87_VIA_AUTOSHIFT_TIMEOUT,
-    M87_VIA_WIRELESS_TIMEOUT
+    M87_VIA_WIRELESS_TIMEOUT,
+    M87_VIA_SOCD_ENABLE,
+    M87_VIA_SOCD_MODE,
+    M87_VIA_SOCD_PAIR_AD,
+    M87_VIA_SOCD_PAIR_WS,
+    M87_VIA_SOCD_PAIR_LR,
+    M87_VIA_SOCD_PAIR_UD
 };
 
 static inline void set_zone_bit(uint8_t bit, bool enable) {
@@ -189,6 +224,16 @@ static inline void set_zone_bit(uint8_t bit, bool enable) {
         zones &= (uint8_t)~bit;
     }
     m87_set_user_zone_mask(zones);
+}
+
+static inline void set_socd_group_bit(uint8_t bit, bool enable) {
+    uint8_t groups = m87_socd_get_groups();
+    if (enable) {
+        groups |= bit;
+    } else {
+        groups &= (uint8_t)~bit;
+    }
+    m87_socd_set_groups(groups);
 }
 
 void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
@@ -205,7 +250,8 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
 
     switch (*command_id) {
         case id_custom_get_value: {
-            uint8_t zones = m87_get_user_zone_mask();
+            uint8_t zones       = m87_get_user_zone_mask();
+            uint8_t socd_groups = m87_socd_get_groups();
             switch (value_id) {
                 case M87_VIA_KEYLIGHT:         value_data[0] = (zones & M87_ZONE_KEYLIGHT) ? 1 : 0; break;
                 case M87_VIA_SIDELIGHT:        value_data[0] = (zones & M87_ZONE_SIDELIGHT) ? 1 : 0; break;
@@ -220,6 +266,12 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                 }
 #    endif
                 case M87_VIA_WIRELESS_TIMEOUT: value_data[0] = m87_get_wireless_eco_mins(); break;
+                case M87_VIA_SOCD_ENABLE:      value_data[0] = m87_socd_get_enabled() ? 1 : 0; break;
+                case M87_VIA_SOCD_MODE:        value_data[0] = (uint8_t)m87_socd_get_mode(); break;
+                case M87_VIA_SOCD_PAIR_AD:     value_data[0] = (socd_groups & M87_SOCD_GROUP_AD) ? 1 : 0; break;
+                case M87_VIA_SOCD_PAIR_WS:     value_data[0] = (socd_groups & M87_SOCD_GROUP_WS) ? 1 : 0; break;
+                case M87_VIA_SOCD_PAIR_LR:     value_data[0] = (socd_groups & M87_SOCD_GROUP_LR) ? 1 : 0; break;
+                case M87_VIA_SOCD_PAIR_UD:     value_data[0] = (socd_groups & M87_SOCD_GROUP_UD) ? 1 : 0; break;
                 default:
                     *command_id = id_unhandled;
                     break;
@@ -247,6 +299,24 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
 #    endif
                 case M87_VIA_WIRELESS_TIMEOUT:
                     m87_set_wireless_eco_mins(value_data[0]);
+                    break;
+                case M87_VIA_SOCD_ENABLE:
+                    m87_socd_set_enabled(value_data[0] != 0);
+                    break;
+                case M87_VIA_SOCD_MODE:
+                    m87_socd_set_mode((m87_socd_mode_t)value_data[0]);
+                    break;
+                case M87_VIA_SOCD_PAIR_AD:
+                    set_socd_group_bit(M87_SOCD_GROUP_AD, value_data[0] != 0);
+                    break;
+                case M87_VIA_SOCD_PAIR_WS:
+                    set_socd_group_bit(M87_SOCD_GROUP_WS, value_data[0] != 0);
+                    break;
+                case M87_VIA_SOCD_PAIR_LR:
+                    set_socd_group_bit(M87_SOCD_GROUP_LR, value_data[0] != 0);
+                    break;
+                case M87_VIA_SOCD_PAIR_UD:
+                    set_socd_group_bit(M87_SOCD_GROUP_UD, value_data[0] != 0);
                     break;
                 default:
                     *command_id = id_unhandled;
