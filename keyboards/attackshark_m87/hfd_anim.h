@@ -9,9 +9,18 @@
 
 extern volatile uint8_t m87_led_zone_mask;
 
-uint8_t m87_get_user_zone_mask(void);
-void    m87_set_user_zone_mask(uint8_t mask);
-void    m87_set_usb_suspended(bool suspended);
+typedef enum {
+    M87_FEEDBACK_BLINK  = 0,
+    M87_FEEDBACK_STATIC = 1,
+    M87_FEEDBACK_BOTH   = 2,
+    M87_FEEDBACK_OFF    = 3
+} m87_feedback_mode_t;
+
+uint8_t             m87_get_user_zone_mask(void);
+void                m87_set_user_zone_mask(uint8_t mask);
+m87_feedback_mode_t m87_get_feedback_mode(void);
+void                m87_set_feedback_mode(m87_feedback_mode_t mode);
+void                m87_set_usb_suspended(bool suspended);
 
 void    hfd_anim_init(void);
 void    hfd_anim_task(void);

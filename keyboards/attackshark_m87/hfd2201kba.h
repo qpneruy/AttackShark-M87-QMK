@@ -36,6 +36,8 @@ enum m87_custom_keycodes {
 #define M87_EECFG_SOCD_WS_OFF      (1u << 26)
 #define M87_EECFG_SOCD_LR_ON       (1u << 27)
 #define M87_EECFG_SOCD_UD_ON       (1u << 28)
+#define M87_EECFG_FEEDBACK_SHIFT   29
+#define M87_EECFG_FEEDBACK_MASK    (0x03u << M87_EECFG_FEEDBACK_SHIFT)
 
 bool    m87_eeconfig_update_masked(uint32_t value, uint32_t mask);
 uint8_t m87_load_settings(void);

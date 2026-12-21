@@ -18,8 +18,6 @@
 #define M87_LED_ESC             0u
 #define M87_LED_BATT_WARN_START 13u
 #define M87_LED_BATT_WARN_END   16u
-#define M87_LED_BATT_BAR_START  17u
-#define M87_LED_BATT_BAR_END    27u
 #define M87_LED_MODE            87u
 
 #define RAW_IN_CAPACITY 2

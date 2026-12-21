@@ -6,6 +6,7 @@
 #include "hfd_anim.h"
 #include "hfd2201kba.h"
 #include "ch582f.h"
+#include "m87_socd.h"
 #if defined(ATTACKSHARK_M87_STRIP_MIRROR)
 #    include "sn32f2xx.h"
 #endif
@@ -27,6 +28,22 @@
 #define RGB_MODE_COOLDOWN_MS         260
 #define BATTERY_SHOW_DURATION_MS     3000u
 #define BATTERY_POLL_INTERVAL_MS     300000u
+
+#define FEEDBACK_BLINK_HALF_MS       120u
+#define FEEDBACK_BLINK_ON_HALVES     4u
+#define FEEDBACK_BLINK_OFF_HALVES    6u
+
+#define FB_FLAG_AUTOSHIFT            (1u << 0)
+#define FB_FLAG_SOCD                 (1u << 1)
+#define FB_FLAG_WINLOCK              (1u << 2)
+
+typedef enum {
+    FB_TARGET_NONE = 0,
+    FB_TARGET_AUTOSHIFT,
+    FB_TARGET_SOCD,
+    FB_TARGET_WINLOCK,
+    FB_TARGET_LAYER
+} fb_target_t;
 
 extern void last_matrix_activity_trigger(void);
 
@@ -56,6 +73,22 @@ static bool           was_charging            = false;
 static bool           was_connected           = false;
 static uint32_t       last_batt_poll_time     = 0;
 static uint32_t       rgb_mode_cooldown_timer = 0;
+
+static m87_feedback_mode_t m87_feedback_mode  = M87_FEEDBACK_BLINK;
+#if defined(RGB_MATRIX_ENABLE)
+static uint8_t        fb_prev_flags           = 0u;
+static uint8_t        fb_prev_layer           = 0u;
+static struct {
+    uint32_t start_time;
+    uint8_t  target;
+    uint8_t  param;
+    uint8_t  r;
+    uint8_t  g;
+    uint8_t  b;
+    uint8_t  half_cycles;
+    bool     active;
+} fb_blink;
+#endif
 
 #if defined(RGB_MATRIX_ENABLE) && defined(RGB_MATRIX_KEYREACTIVE_ENABLED)
 static uint8_t        reactive_delta          = 0;
@@ -94,9 +127,15 @@ static uint8_t  step_toward_u8(uint8_t cur, uint8_t target, uint8_t step);
 #endif
 
 #if defined(RGB_MATRIX_ENABLE)
-static void     render_battery_indicator(uint8_t led_min, uint8_t led_max);
+#    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
+static void     render_battery_indicator(void);
+#    endif
 static void     render_battery_warn(uint8_t led_min, uint8_t led_max, uint32_t now, bool critical, bool low_batt);
 static void     render_wireless_indicator(uint8_t led_min, uint8_t led_max, uint32_t now, bool low_batt);
+static uint8_t  feedback_read_flags(void);
+static uint8_t  feedback_get_custom_layer(void);
+static void     feedback_poll_toggles(void);
+static void     render_toggle_feedback(uint8_t led_min, uint8_t led_max, uint32_t now);
 #endif
 
 // ==========================================================================
@@ -147,6 +186,19 @@ void m87_set_user_zone_mask(uint8_t mask) {
     m87_sync_led_zones();
 }
 
+m87_feedback_mode_t m87_get_feedback_mode(void) {
+    return m87_feedback_mode;
+}
+
+void m87_set_feedback_mode(m87_feedback_mode_t mode) {
+    m87_feedback_mode = (mode <= M87_FEEDBACK_OFF) ? mode : M87_FEEDBACK_BLINK;
+#if defined(RGB_MATRIX_ENABLE)
+    if (m87_feedback_mode != M87_FEEDBACK_BLINK && m87_feedback_mode != M87_FEEDBACK_BOTH) {
+        fb_blink.active = false;
+    }
+#endif
+}
+
 void m87_set_usb_suspended(bool suspended) {
     usb_suspended = suspended;
     m87_sync_led_zones();
@@ -161,7 +213,10 @@ void hfd_anim_init(void) {
         rgb_user_off = true;
         rgb_matrix_enable_noeeprom();
     }
-    last_rgb_mode = rgb_matrix_config.mode;
+    last_rgb_mode   = rgb_matrix_config.mode;
+    fb_prev_flags   = feedback_read_flags();
+    fb_prev_layer   = feedback_get_custom_layer();
+    fb_blink.active = false;
 #endif
     m87_sync_led_zones();
 #if defined(RGB_MATRIX_ENABLE) && defined(RGB_MATRIX_KEYREACTIVE_ENABLED)
@@ -189,6 +244,7 @@ void hfd_anim_task(void) {
         last_rgb_mode = rgb_matrix_config.mode;
         rgb_user_off  = false;
     }
+    feedback_poll_toggles();
 #endif
     m87_sync_led_zones();
 
@@ -419,11 +475,21 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
         }
     } else {
         hfd_anim_render(led_min, led_max, now);
+        render_toggle_feedback(led_min, led_max, now);
     }
 
+#if defined(ATTACKSHARK_M87_STRIP_MIRROR)
     if (show_batt) {
-        render_battery_indicator(led_min, led_max);
+        render_battery_indicator();
+    } else if (unplugged_wireless && (!anim_running || low_batt) && (batt_pct < 15u || low_batt)) {
+        uint8_t r = ((now >> 9) & 1u) ? 255u : 0u;
+        for (uint8_t i = 0u; i < M87_LIGHTBAR_LED_COUNT; i++) {
+            sn32f2xx_set_lightbar_led(i, r, 0u, 0u);
+        }
     }
+#else
+    (void)show_batt;
+#endif
 
     if (batt_warn) {
         render_battery_warn(led_min, led_max, now, batt_pct < 15u, low_batt);
@@ -608,31 +674,229 @@ static bool expand_effect_render(uint8_t led_min, uint8_t led_max, uint32_t now,
 #endif
 
 #if defined(RGB_MATRIX_ENABLE)
-static void render_battery_indicator(uint8_t led_min, uint8_t led_max) {
-    uint8_t start = (led_min > M87_LED_BATT_BAR_START) ? led_min : M87_LED_BATT_BAR_START;
-    uint8_t end   = (led_max < M87_LED_BATT_BAR_END) ? led_max : M87_LED_BATT_BAR_END;
-    if (start >= end) {
+#    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
+static void render_battery_indicator(void) {
+    uint8_t pct = ch582f_get_battery_level();
+    uint8_t lit_count;
+    uint8_t r, g;
+
+    if (pct <= 15u) {
+        lit_count = 1u;
+        r         = 255u;
+        g         = 0u;
+    } else if (pct <= 33u) {
+        lit_count = 2u;
+        r         = 255u;
+        g         = 80u;
+    } else if (pct <= 50u) {
+        lit_count = 3u;
+        r         = 255u;
+        g         = 200u;
+    } else if (pct <= 67u) {
+        lit_count = 4u;
+        r         = 160u;
+        g         = 255u;
+    } else if (pct <= 84u) {
+        lit_count = 5u;
+        r         = 0u;
+        g         = 255u;
+    } else {
+        lit_count = 6u;
+        r         = 0u;
+        g         = 255u;
+    }
+
+    for (uint8_t i = 0u; i < M87_LIGHTBAR_LED_COUNT; i++) {
+        if (i < lit_count) {
+            sn32f2xx_set_lightbar_led(i, r, g, 0u);
+        } else {
+            sn32f2xx_set_lightbar_led(i, 0u, 0u, 0u);
+        }
+    }
+}
+#    endif
+
+static uint8_t feedback_read_flags(void) {
+    uint8_t flags = 0u;
+#    if defined(AUTO_SHIFT_ENABLE)
+    if (get_autoshift_state()) {
+        flags |= FB_FLAG_AUTOSHIFT;
+    }
+#    endif
+    if (m87_socd_get_enabled()) {
+        flags |= FB_FLAG_SOCD;
+    }
+    if (keymap_config.no_gui) {
+        flags |= FB_FLAG_WINLOCK;
+    }
+    return flags;
+}
+
+static uint8_t feedback_get_custom_layer(void) {
+    uint8_t layer = get_highest_layer(layer_state);
+    return (layer >= 2u) ? layer : 0u;
+}
+
+static void feedback_trigger_blink(uint8_t target, uint8_t param, uint8_t r, uint8_t g, uint8_t b, uint8_t half_cycles) {
+    if (m87_feedback_mode != M87_FEEDBACK_BLINK && m87_feedback_mode != M87_FEEDBACK_BOTH) {
+        return;
+    }
+    fb_blink.start_time  = timer_read32();
+    fb_blink.target      = target;
+    fb_blink.param       = param;
+    fb_blink.r           = r;
+    fb_blink.g           = g;
+    fb_blink.b           = b;
+    fb_blink.half_cycles = half_cycles;
+    fb_blink.active      = true;
+}
+
+static void feedback_poll_toggles(void) {
+    uint8_t cur_flags = feedback_read_flags();
+    uint8_t changed   = cur_flags ^ fb_prev_flags;
+    fb_prev_flags     = cur_flags;
+
+#    if defined(AUTO_SHIFT_ENABLE)
+    if (changed & FB_FLAG_AUTOSHIFT) {
+        if (cur_flags & FB_FLAG_AUTOSHIFT) {
+            feedback_trigger_blink(FB_TARGET_AUTOSHIFT, 0u, 0u, 255u, 0u, FEEDBACK_BLINK_ON_HALVES);
+        } else {
+            feedback_trigger_blink(FB_TARGET_AUTOSHIFT, 0u, 255u, 0u, 0u, FEEDBACK_BLINK_OFF_HALVES);
+        }
+    }
+#    endif
+    if (changed & FB_FLAG_SOCD) {
+        uint8_t groups = m87_socd_get_groups();
+        if (cur_flags & FB_FLAG_SOCD) {
+            feedback_trigger_blink(FB_TARGET_SOCD, groups, 0u, 255u, 255u, FEEDBACK_BLINK_ON_HALVES);
+        } else {
+            feedback_trigger_blink(FB_TARGET_SOCD, groups, 255u, 0u, 0u, FEEDBACK_BLINK_OFF_HALVES);
+        }
+    }
+    if (changed & FB_FLAG_WINLOCK) {
+        if (cur_flags & FB_FLAG_WINLOCK) {
+            feedback_trigger_blink(FB_TARGET_WINLOCK, 0u, 255u, 0u, 0u, FEEDBACK_BLINK_ON_HALVES);
+        } else {
+            feedback_trigger_blink(FB_TARGET_WINLOCK, 0u, 0u, 255u, 0u, FEEDBACK_BLINK_OFF_HALVES);
+        }
+    }
+
+    uint8_t cur_layer = feedback_get_custom_layer();
+    if (cur_layer != fb_prev_layer) {
+        if (cur_layer >= 2u) {
+            feedback_trigger_blink(FB_TARGET_LAYER, cur_layer, 100u, 180u, 255u, FEEDBACK_BLINK_ON_HALVES);
+        } else if (fb_prev_layer >= 2u) {
+            feedback_trigger_blink(FB_TARGET_LAYER, fb_prev_layer, 255u, 100u, 0u, FEEDBACK_BLINK_OFF_HALVES);
+        }
+        fb_prev_layer = cur_layer;
+    }
+
+    if (fb_blink.active &&
+        timer_elapsed32(fb_blink.start_time) >= ((uint32_t)fb_blink.half_cycles * FEEDBACK_BLINK_HALF_MS)) {
+        fb_blink.active = false;
+    }
+}
+
+static void set_feedback_key(uint8_t row, uint8_t col, uint8_t led_min, uint8_t led_max,
+                             uint8_t r, uint8_t g, uint8_t b) {
+    uint8_t led = g_led_config.matrix_co[row][col];
+    if (led != NO_LED && led >= led_min && led < led_max) {
+        rgb_matrix_set_color(led, r, g, b);
+#    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
+        sn32f2xx_mark_indicator_led(led);
+#    endif
+    }
+}
+
+static void render_feedback_target(uint8_t target, uint8_t param, uint8_t led_min, uint8_t led_max,
+                                   uint8_t r, uint8_t g, uint8_t b) {
+    switch (target) {
+#    if defined(AUTO_SHIFT_ENABLE)
+        case FB_TARGET_AUTOSHIFT:
+            set_feedback_key(4u, 0u, led_min, led_max, r, g, b);
+            set_feedback_key(4u, 13u, led_min, led_max, r, g, b);
+            break;
+#    endif
+        case FB_TARGET_SOCD: {
+            uint8_t groups = param;
+            if (groups == 0u) {
+                groups = M87_SOCD_GROUP_AD | M87_SOCD_GROUP_WS;
+            }
+            if (groups & M87_SOCD_GROUP_AD) {
+                set_feedback_key(3u, 1u, led_min, led_max, r, g, b);
+                set_feedback_key(3u, 3u, led_min, led_max, r, g, b);
+            }
+            if (groups & M87_SOCD_GROUP_WS) {
+                set_feedback_key(2u, 2u, led_min, led_max, r, g, b);
+                set_feedback_key(3u, 2u, led_min, led_max, r, g, b);
+            }
+            if (groups & M87_SOCD_GROUP_LR) {
+                set_feedback_key(5u, 14u, led_min, led_max, r, g, b);
+                set_feedback_key(5u, 16u, led_min, led_max, r, g, b);
+            }
+            if (groups & M87_SOCD_GROUP_UD) {
+                set_feedback_key(4u, 15u, led_min, led_max, r, g, b);
+                set_feedback_key(5u, 15u, led_min, led_max, r, g, b);
+            }
+            break;
+        }
+        case FB_TARGET_WINLOCK:
+            set_feedback_key(5u, 1u, led_min, led_max, r, g, b);
+            break;
+
+        case FB_TARGET_LAYER: {
+            uint8_t col = (param > 9u) ? 9u : ((param < 1u) ? 1u : param);
+            set_feedback_key(1u, col, led_min, led_max, r, g, b);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static void render_toggle_feedback(uint8_t led_min, uint8_t led_max, uint32_t now) {
+    if (m87_feedback_mode == M87_FEEDBACK_OFF) {
         return;
     }
 
-    uint8_t pct       = ch582f_get_battery_level();
-    uint8_t lit_count = (pct >= 95) ? 10 : (uint8_t)(((uint16_t)(pct + 5) * 205) >> 11);
-    if (lit_count == 0) {
-        lit_count = 1;
+    if (m87_feedback_mode == M87_FEEDBACK_STATIC || m87_feedback_mode == M87_FEEDBACK_BOTH) {
+#    if defined(AUTO_SHIFT_ENABLE)
+        if (get_autoshift_state()) {
+            render_feedback_target(FB_TARGET_AUTOSHIFT, 0u, led_min, led_max, 0u, 255u, 0u);
+        }
+#    endif
+        if (m87_socd_get_enabled()) {
+            render_feedback_target(FB_TARGET_SOCD, m87_socd_get_groups(), led_min, led_max, 0u, 255u, 255u);
+        }
+        if (keymap_config.no_gui) {
+            render_feedback_target(FB_TARGET_WINLOCK, 0u, led_min, led_max, 255u, 0u, 0u);
+        }
+        uint8_t cur_layer = feedback_get_custom_layer();
+        if (cur_layer >= 2u) {
+            render_feedback_target(FB_TARGET_LAYER, cur_layer, led_min, led_max, 100u, 180u, 255u);
+        }
     }
 
-    uint8_t r = (pct <= 50) ? 255 : 0;
-    uint8_t g = (pct <= 20) ? 0   : ((pct <= 50) ? 180 : 255);
-
-    for (uint8_t idx = start; idx < end; idx++) {
-        if ((idx - M87_LED_BATT_BAR_START) < lit_count) {
-            rgb_matrix_set_color(idx, r, g, 0);
-        } else {
-            rgb_matrix_set_color(idx, 0, 0, 0);
+    if (fb_blink.active &&
+        (m87_feedback_mode == M87_FEEDBACK_BLINK || m87_feedback_mode == M87_FEEDBACK_BOTH)) {
+        uint32_t elapsed = now - fb_blink.start_time;
+        uint32_t total   = (uint32_t)fb_blink.half_cycles * FEEDBACK_BLINK_HALF_MS;
+        if (elapsed >= total) {
+            fb_blink.active = false;
+            return;
         }
-#if defined(ATTACKSHARK_M87_STRIP_MIRROR)
-        sn32f2xx_mark_indicator_led(idx);
-#endif
+        uint16_t rem  = (uint16_t)elapsed;
+        uint8_t  step = 0u;
+        while (rem >= FEEDBACK_BLINK_HALF_MS) {
+            rem -= FEEDBACK_BLINK_HALF_MS;
+            step++;
+        }
+        if ((step & 1u) == 0u) {
+            render_feedback_target(fb_blink.target, fb_blink.param, led_min, led_max,
+                                   fb_blink.r, fb_blink.g, fb_blink.b);
+        } else {
+            render_feedback_target(fb_blink.target, fb_blink.param, led_min, led_max, 0u, 0u, 0u);
+        }
     }
 }
 

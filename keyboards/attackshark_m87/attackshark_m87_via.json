@@ -420,6 +420,17 @@
               "type": "range",
               "options": [80, 255],
               "content": ["id_m87_autoshift_timeout", 0, 6]
+            },
+            {
+              "label": "Mode Toggle RGB Feedback",
+              "type": "dropdown",
+              "options": [
+                ["Blink on Toggle", 0],
+                ["Static Highlight", 1],
+                ["Blink + Static", 2],
+                ["Off", 3]
+              ],
+              "content": ["id_m87_feedback_mode", 0, 14]
             }
           ]
         },

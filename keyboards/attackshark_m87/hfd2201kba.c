@@ -90,6 +90,7 @@ uint8_t m87_load_settings(void) {
     m87_socd_set_groups(socd_groups);
     m87_socd_set_mode((cfg & M87_EECFG_SOCD_NEUTRAL) ? M87_SOCD_MODE_NEUTRAL : M87_SOCD_MODE_LAST_INPUT);
     m87_socd_set_enabled((cfg & M87_EECFG_SOCD_ON) != 0u);
+    m87_set_feedback_mode((m87_feedback_mode_t)((cfg >> M87_EECFG_FEEDBACK_SHIFT) & 0x03u));
 
     return (uint8_t)(cfg & M87_EECFG_BT_PRF_MASK);
 }
@@ -106,6 +107,7 @@ void eeconfig_init_kb(void) {
     m87_socd_set_enabled(false);
     m87_socd_set_mode(M87_SOCD_MODE_LAST_INPUT);
     m87_socd_set_groups(M87_SOCD_GROUP_DEFAULT);
+    m87_set_feedback_mode(M87_FEEDBACK_BLINK);
     eeconfig_init_user();
 }
 
@@ -135,13 +137,15 @@ void m87_save_settings(void) {
     if (!(socd_groups & M87_SOCD_GROUP_WS))                   cfg |= M87_EECFG_SOCD_WS_OFF;
     if (socd_groups & M87_SOCD_GROUP_LR)                      cfg |= M87_EECFG_SOCD_LR_ON;
     if (socd_groups & M87_SOCD_GROUP_UD)                      cfg |= M87_EECFG_SOCD_UD_ON;
+    cfg |= (((uint32_t)m87_get_feedback_mode() & 0x03u) << M87_EECFG_FEEDBACK_SHIFT);
 
     const uint32_t mask = M87_EECFG_SIDELIGHT_OFF | M87_EECFG_LIGHTBAR_OFF | M87_EECFG_KEYLIGHT_OFF |
                           M87_EECFG_WIRELESS_ECO_OFF | M87_EECFG_ECO_MIN_MASK |
                           M87_EECFG_AUTOSHIFT_ON | M87_EECFG_AS_TIME_MASK |
                           M87_EECFG_SOCD_ON | M87_EECFG_SOCD_NEUTRAL |
                           M87_EECFG_SOCD_AD_OFF | M87_EECFG_SOCD_WS_OFF |
-                          M87_EECFG_SOCD_LR_ON | M87_EECFG_SOCD_UD_ON;
+                          M87_EECFG_SOCD_LR_ON | M87_EECFG_SOCD_UD_ON |
+                          M87_EECFG_FEEDBACK_MASK;
     m87_eeconfig_update_masked(cfg, mask);
 }
 
@@ -213,7 +217,8 @@ enum {
     M87_VIA_SOCD_PAIR_AD,
     M87_VIA_SOCD_PAIR_WS,
     M87_VIA_SOCD_PAIR_LR,
-    M87_VIA_SOCD_PAIR_UD
+    M87_VIA_SOCD_PAIR_UD,
+    M87_VIA_FEEDBACK_MODE = 14
 };
 
 static inline void set_zone_bit(uint8_t bit, bool enable) {
@@ -272,6 +277,7 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                 case M87_VIA_SOCD_PAIR_WS:     value_data[0] = (socd_groups & M87_SOCD_GROUP_WS) ? 1 : 0; break;
                 case M87_VIA_SOCD_PAIR_LR:     value_data[0] = (socd_groups & M87_SOCD_GROUP_LR) ? 1 : 0; break;
                 case M87_VIA_SOCD_PAIR_UD:     value_data[0] = (socd_groups & M87_SOCD_GROUP_UD) ? 1 : 0; break;
+                case M87_VIA_FEEDBACK_MODE:    value_data[0] = (uint8_t)m87_get_feedback_mode(); break;
                 default:
                     *command_id = id_unhandled;
                     break;
@@ -317,6 +323,9 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                     break;
                 case M87_VIA_SOCD_PAIR_UD:
                     set_socd_group_bit(M87_SOCD_GROUP_UD, value_data[0] != 0);
+                    break;
+                case M87_VIA_FEEDBACK_MODE:
+                    m87_set_feedback_mode((m87_feedback_mode_t)value_data[0]);
                     break;
                 default:
                     *command_id = id_unhandled;
