@@ -133,12 +133,25 @@ bool matrix_can_read(void) {
 #    endif
 extern volatile uint8_t m87_led_zone_mask;
 
-static uint32_t indicator_mask;
-static uint32_t indicator_mask_buf;
+static uint32_t indicator_mask[3];
+static uint32_t indicator_mask_buf[3];
+static RGB      lightbar_override[M87_LIGHTBAR_LED_COUNT];
+static RGB      lightbar_override_buf[M87_LIGHTBAR_LED_COUNT];
+static uint8_t  lightbar_override_mask;
+static uint8_t  lightbar_override_mask_buf;
 
 void sn32f2xx_mark_indicator_led(uint8_t index) {
-    if (index < 32u) {
-        indicator_mask_buf |= (1u << index);
+    if (index < 96u) {
+        indicator_mask_buf[index >> 5] |= (1u << (index & 31u));
+    }
+}
+
+void sn32f2xx_set_lightbar_led(uint8_t index, uint8_t r, uint8_t g, uint8_t b) {
+    if (index < M87_LIGHTBAR_LED_COUNT) {
+        lightbar_override_buf[index].r = r * SN32F2XX_LED_OUTPUT_LUMINOSITY_R;
+        lightbar_override_buf[index].g = g * SN32F2XX_LED_OUTPUT_LUMINOSITY_G;
+        lightbar_override_buf[index].b = b * SN32F2XX_LED_OUTPUT_LUMINOSITY_B;
+        lightbar_override_mask_buf |= (uint8_t)(1u << index);
     }
 }
 #endif
@@ -467,7 +480,7 @@ static void update_pwm_channels(PWMDriver *pwmp) {
 #    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
             bool led_en = keylight_en ||
                           ((g_led_config.flags[led_index] & LED_FLAG_INDICATOR) != 0) ||
-                          (led_index < 32u && ((indicator_mask & (1u << led_index)) != 0u));
+                          (led_index < 96u && ((indicator_mask[led_index >> 5] & (1u << (led_index & 31u))) != 0u));
             if (led_en)
 #    endif
             {
@@ -482,7 +495,7 @@ static void update_pwm_channels(PWMDriver *pwmp) {
 #    if defined(ATTACKSHARK_M87_STRIP_MIRROR)
             bool led_en = keylight_en ||
                           ((g_led_config.flags[led_index] & LED_FLAG_INDICATOR) != 0) ||
-                          (led_index < 32u && ((indicator_mask & (1u << led_index)) != 0u));
+                          (led_index < 96u && ((indicator_mask[led_index >> 5] & (1u << (led_index & 31u))) != 0u));
             if (led_en && non_zero) {
                 enable_pwm_output = true;
             }
@@ -524,7 +537,13 @@ static void update_pwm_channels(PWMDriver *pwmp) {
 
     // 3. Logo strip (B11 - Channel 3): Normal RGB
     uint8_t lg_duty = 0;
-    if (lightbar_en) {
+    if (current_key_row < M87_LIGHTBAR_LED_COUNT && ((lightbar_override_mask & (1u << current_key_row)) != 0u)) {
+        RGB lg_led = lightbar_override[current_key_row];
+        lg_duty    = (row_ch == 0) ? lg_led.b : ((row_ch == 1) ? lg_led.g : lg_led.r);
+        if (lg_duty != 0) {
+            enable_pwm_output = true;
+        }
+    } else if (lightbar_en) {
         uint8_t logo_idx = (current_key_row <= 1) ? g_led_config.matrix_co[3][14] :
                            ((current_key_row <= 3) ? g_led_config.matrix_co[3][15] : g_led_config.matrix_co[3][16]);
         if (logo_idx < SN32F2XX_LED_COUNT) {
@@ -738,7 +757,10 @@ void sn32f2xx_init(void) {
 
 void sn32f2xx_flush(void) {
 #if defined(ATTACKSHARK_M87_STRIP_MIRROR)
-    indicator_mask &= indicator_mask_buf;
+    indicator_mask[0] &= indicator_mask_buf[0];
+    indicator_mask[1] &= indicator_mask_buf[1];
+    indicator_mask[2] &= indicator_mask_buf[2];
+    lightbar_override_mask &= lightbar_override_mask_buf;
     __asm__ volatile("" ::: "memory");
 #endif
     if (led_state_buf_update_required) {
@@ -746,9 +768,18 @@ void sn32f2xx_flush(void) {
         led_state_buf_update_required = false;
     }
 #if defined(ATTACKSHARK_M87_STRIP_MIRROR)
+    if (lightbar_override_mask_buf != 0u) {
+        memcpy(lightbar_override, lightbar_override_buf, sizeof(lightbar_override));
+    }
     __asm__ volatile("" ::: "memory");
-    indicator_mask     = indicator_mask_buf;
-    indicator_mask_buf = 0u;
+    indicator_mask[0]          = indicator_mask_buf[0];
+    indicator_mask[1]          = indicator_mask_buf[1];
+    indicator_mask[2]          = indicator_mask_buf[2];
+    indicator_mask_buf[0]      = 0u;
+    indicator_mask_buf[1]      = 0u;
+    indicator_mask_buf[2]      = 0u;
+    lightbar_override_mask     = lightbar_override_mask_buf;
+    lightbar_override_mask_buf = 0u;
 #endif
 }
 
